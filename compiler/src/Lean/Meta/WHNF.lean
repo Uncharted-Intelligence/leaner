@@ -104,15 +104,48 @@ private def computeConstKindFlags (env : Environment) (name : Name) : UInt8 :=
     let f := if env.isProjectionFn name then f ||| 0x01 else f
     if isMatcherCore env name then f ||| 0x02 else f
 
+private structure ConstKindTier2Cache where
+  header?     : Option EnvironmentHeader := none
+  isExporting : Bool := false
+  auxRecState : NameSet := {}
+  map         : Std.HashMap Name UInt8 := {}
+
+private instance : Inhabited ConstKindTier2Cache := ⟨{}⟩
+
+private builtin_initialize constKindTier2Ref : IO.Ref ConstKindTier2Cache ← IO.mkRef {}
+
+/-- Persistent Tier-2 cache for imported constant kind flags across requests and local `addDecl`s.
+Owns `header` and `auxRecState` (so pointers stay valid and `markAuxRecursor` invalidates cleanly). -/
+private def getConstKindFlagsTier2 (env : Environment) (name : Name) : BaseIO UInt8 := do
+  let cache ← constKindTier2Ref.get
+  let envHeader := env.header
+  let envExp := env.isExporting
+  let auxState := auxRecExt.getState env
+  let sameHeader := match cache.header? with
+    | some h => sameObject h envHeader && cache.isExporting == envExp && sameObject cache.auxRecState auxState
+    | none => false
+  if sameHeader then
+    if let some flags := cache.map[name]? then
+      discard <| constKindStore name env flags
+      return flags
+  let flags := computeConstKindFlags env name
+  if flags != 0 then
+    discard <| constKindStore name env flags
+    if env.isImportedConst name then
+      constKindTier2Ref.modify fun c =>
+        let same := match c.header? with
+          | some h => sameObject h envHeader && c.isExporting == envExp && sameObject c.auxRecState auxState
+          | none => false
+        let m := if same && c.map.size < 32768 then c.map else {}
+        { header? := some envHeader, isExporting := envExp, auxRecState := auxState, map := m.insert name flags }
+  return flags
+
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_meta_get_const_kind_flags]
 def getConstKindFlagsImp (env : Environment) (name : Name) : BaseIO UInt8 := do
   let cached ← constKindFind name env
   if cached != 0 then return cached
-  let flags := computeConstKindFlags env name
-  if flags != 0 then
-    discard <| constKindStore name env flags
-  return flags
+  getConstKindFlagsTier2 env name
 
 @[extern "lean_turbo_whnf_memo_find"]
 private opaque whnfMemoFind (e : @& Expr) (config extra : UInt64)
@@ -368,6 +401,8 @@ mutual
 
   /-- Return `some (Expr.mvar mvarId)` if metavariable `mvarId` is blocking reduction. -/
   partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) := do
+    if !e.hasExprMVar && !e.hasFVar then
+      return none
     match e with
     | .mdata _ e  => getStuckMVar? e
     | .proj _ _ e => getStuckMVar? (← whnf e)
@@ -385,6 +420,14 @@ mutual
         | .mvar mvarId => return some mvarId
         | _ => getStuckMVar? e
       | .const fName _ =>
+        if isCheckedRun (← getOptions) then
+          let flags ← getConstKindFlagsImp (← getEnv) fName
+          if !e.hasExprMVar then
+            if (flags &&& 0x04) == 0 then return none
+          else
+            -- Skip absent constants and `.axiomInfo`/`.ctorInfo`/`.inductInfo`, while still allowing
+            -- `.thmInfo`/`.opaqueInfo` `Prop`-valued copied-parent projections in `auxParentProjInfoExt`.
+            if flags == 0 || ((flags &&& 0x38) != 0 && (flags &&& 0x05) == 0) then return none
         match (← getEnv).find? fName with
         | some <| .recInfo recVal  => isRecStuck? recVal e.getAppArgs
         | some <| .quotInfo recVal => isQuotRecStuck? recVal e.getAppArgs
@@ -473,6 +516,52 @@ end
   if c.levelParams.length != lvls.length then
     failK ()
   else
+    let sz := revArgs.size
+    if sz > 0 then
+      if let some rawVal := c.value? (allowOpaque := false) then
+        let rec peel (e : Expr) (i : Nat) : Expr × Nat :=
+          match e with
+          | .lam _ _ b _ =>
+            if i + 1 < sz then peel b (i + 1) else (b, sz)
+          | .mdata _ b =>
+            if preserveMData then (e, i) else peel b i
+          | _ => (e, i)
+        let (body, peeled) := peel rawVal 0
+        if peeled > 0 && (lvls.isEmpty || !body.hasLevelParam || body.approxDepth <= 4) then
+          let body := if lvls.isEmpty || !body.hasLevelParam then body else body.instantiateLevelParams c.levelParams lvls
+          let val :=
+            match body with
+            | .proj s idx (.bvar vidx) =>
+              if vidx < peeled then
+                if peeled == sz then
+                  mkProj s idx revArgs[vidx]!
+                else
+                  let n := sz - peeled
+                  Expr.mkAppRevRange (mkProj s idx revArgs[n + vidx]!) 0 n revArgs
+              else if peeled == sz then
+                body.instantiate revArgs
+              else
+                let n := sz - peeled
+                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
+            | .bvar vidx =>
+              if vidx < peeled then
+                if peeled == sz then
+                  revArgs[vidx]!
+                else
+                  let n := sz - peeled
+                  Expr.mkAppRevRange revArgs[n + vidx]! 0 n revArgs
+              else if peeled == sz then
+                body.instantiate revArgs
+              else
+                let n := sz - peeled
+                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
+            | _ =>
+              if peeled == sz then
+                body.instantiate revArgs
+              else
+                let n := sz - peeled
+                Expr.mkAppRevRange (body.instantiateRange n sz revArgs) 0 n revArgs
+          return ← successK val
     let val ← instantiateValueLevelParams c lvls
     let val := val.betaRev revArgs (preserveMData := preserveMData)
     successK val

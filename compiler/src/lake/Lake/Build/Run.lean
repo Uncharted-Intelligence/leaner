@@ -168,17 +168,17 @@ def scanJobs (new unfinished : Array OpaqueJob) : MonitorM (Array OpaqueJob × A
   let r ← unfinished.foldlM pollJobs (#[], #[])
   new.foldlM pollJobs r
 
-def sleep : MonitorM PUnit := do
+def sleep (pollFrequency : Nat) : MonitorM PUnit := do
   let now ← IO.monoMsNow
   let lastUpdate := (← get).lastUpdate
-  let sleepTime : Nat := (← read).updateFrequency - (now - lastUpdate)
+  let sleepTime : Nat := pollFrequency - (now - lastUpdate)
   if sleepTime > 0 then
     IO.sleep sleepTime.toUInt32
   let now ← IO.monoMsNow
   modify fun s => {s with lastUpdate := now}
 
 partial def loop
-  (new unfinished : Array OpaqueJob)
+  (new unfinished : Array OpaqueJob) (lastRender : Nat := 0)
 : MonitorM PUnit := do
   let (running, unfinished) ← scanJobs new unfinished
   let ctx ← read
@@ -187,16 +187,24 @@ partial def loop
       unless (← get).failures.isEmpty do
         tk.set
   if h : 0 < unfinished.size then
-    renderProgress running unfinished h
-    sleep
+    let now ← IO.monoMsNow
+    let lastRender ←
+      if lastRender == 0 || now - lastRender ≥ ctx.updateFrequency then
+        renderProgress running unfinished h
+        pure now
+      else
+        pure lastRender
+    -- Wake up within 10ms to observe finished jobs promptly while keeping ANSI redraws at
+    -- `ctx.updateFrequency` (100ms).
+    sleep (min ctx.updateFrequency 10)
     let new ← drainQueue
-    loop new unfinished
+    loop new unfinished lastRender
   else
     -- Must recheck queue for new tasks before terminating the loop.
     -- Finished tasks may have registered new tasks.
     let new ← drainQueue
     if 0 < new.size then
-      loop new unfinished
+      loop new unfinished lastRender
 
 def main (init : Array OpaqueJob) : MonitorM PUnit := do
   let new ← drainQueue

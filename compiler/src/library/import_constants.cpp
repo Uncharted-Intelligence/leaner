@@ -3,6 +3,7 @@ Copyright (c) 2026 Uncharted Intelligence. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 */
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,22 @@ extern "C" LEAN_EXPORT uint8 lean_turbo_is_lazy_ext_slot(b_obj_arg o, b_obj_arg 
         && lean_ptr_tag(o) == 1
         && lean_ctor_num_objs(o) == 4
         && lean_ctor_get(o, 3) == sentinel) ? 1 : 0;
+}
+
+/* O(1) check whether a `LazyExtSlot.lazy` slot's underlying `Thunk` has already been evaluated.
+   Used by `EnvExtension.modifyLazyOrForcedImpl` to unwrap already-forced slots directly instead
+   of building nested `mapLazySlotThunk` chains on repeated `open`/scope operations. */
+extern "C" LEAN_EXPORT uint8 lean_turbo_is_lazy_ext_slot_forced(b_obj_arg o, b_obj_arg sentinel) {
+    if (lean_is_scalar(o)
+        || lean_ptr_tag(o) != 1
+        || lean_ctor_num_objs(o) != 4
+        || lean_ctor_get(o, 3) != sentinel) {
+        return 0;
+    }
+    lean_object * thunk = lean_ctor_get(o, 1);
+    return (!lean_is_scalar(thunk)
+        && lean_is_thunk(thunk)
+        && lean_to_thunk(thunk)->m_value.load(std::memory_order_acquire) != nullptr) ? 1 : 0;
 }
 
 // ============================================================================
@@ -180,6 +197,28 @@ static inline uint64_t scramble_hash(uint64_t h) {
     return fold ^ (fold >> 16);
 }
 
+static inline uint16_t name_hash_tag(uint64_t h) {
+    return static_cast<uint16_t>((h >> 32) ^ (h >> 48));
+}
+
+static inline void prefetch_read(void const * p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 1);
+#else
+    (void)p;
+#endif
+}
+
+#if defined(LEAN_MULTI_THREAD)
+static inline void prefetch_write(void const * p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 1, 1);
+#else
+    (void)p;
+#endif
+}
+#endif
+
 static inline bool is_immortal(lean_object * o) {
     return lean_is_scalar(o) || lean_turbo_get_rc(o) == 0;
 }
@@ -216,10 +255,76 @@ static inline bool bucket_contains_name(lean_object * head, lean_object * cname,
     return false;
 }
 
-/* Allocate `AssocList.cons k v tail` (tag 1, 3 obj fields), consuming `tail`
-   ownership from the bucket slot. When `premark` is true and every child is
-   already immortal (scalar or `m_rc == 0`), mark the new node `m_rc = 0` so
-   `Runtime.markPersistent` skips it in O(1). */
+/* Compact 8-byte L2-resident per-bucket tag filter: stores up to 3 independent 16-bit
+   high-hash tags (`t0..t2`) plus bucket length (`len`), rejecting ~99.9% of non-duplicate
+   bucket collisions without dereferencing `AssocList.cons` nodes or cold `.olean` `Name`s. */
+struct bucket_filter {
+    uint16_t t0;
+    uint16_t t1;
+    uint16_t t2;
+    uint16_t len;
+};
+
+/* Returns `true` if `cname` is already in bucket `head`. Otherwise records `tag` into `bf`
+   and returns `false`. Soundness: equal `Name`s always have identical 64-bit hashes and
+   therefore identical 16-bit `tag`s, so any mismatch proves non-membership. */
+static inline bool bucket_has_or_record(
+        lean_object * head, bucket_filter & bf, lean_object * cname, uint16_t tag) {
+    uint16_t const len = bf.len;
+    if (LEAN_LIKELY(len == 0)) {
+        bf.t0 = tag;
+        bf.len = 1;
+        return false;
+    }
+    if (LEAN_LIKELY(len == 1)) {
+        if (LEAN_LIKELY(bf.t0 != tag)) {
+            bf.t1 = tag;
+            bf.len = 2;
+            return false;
+        }
+    } else if (LEAN_LIKELY(len == 2)) {
+        if (LEAN_LIKELY(bf.t0 != tag && bf.t1 != tag)) {
+            bf.t2 = tag;
+            bf.len = 3;
+            return false;
+        }
+    } else if (len == 3) {
+        if (LEAN_LIKELY(bf.t0 != tag && bf.t1 != tag && bf.t2 != tag)) {
+            bf.len = 4;
+            return false;
+        }
+    }
+    uint64_t const h = lean_name_hash(cname);
+    if (bucket_contains_name(head, cname, h)) {
+        return true;
+    }
+    if (len == 1) {
+        bf.t1 = tag;
+        bf.len = 2;
+    } else if (len == 2) {
+        bf.t2 = tag;
+        bf.len = 3;
+    } else if (len == 3) {
+        bf.len = 4;
+    }
+    return false;
+}
+
+/* Fast-path `AssocList.cons` allocation when module-level persistence transitivity has already
+   proved that `k`, `v`, and `tail` are all immortal (`scalar || m_rc == 0`). Never touches
+   cold `.olean` `ConstantInfo` or `Name` object headers. */
+static inline lean_object * mk_assoc_cons_immortal(
+        lean_object * k, lean_object * v, lean_object * tail) {
+    lean_object * node = lean_alloc_ctor(1, 3, 0);
+    lean_ctor_set(node, 0, k);
+    lean_ctor_set(node, 1, v);
+    lean_ctor_set(node, 2, tail);
+    lean_turbo_set_rc(node, 0);
+    return node;
+}
+
+/* Fallback `AssocList.cons k v tail` (tag 1, 3 obj fields), consuming `tail` ownership from the
+   bucket slot. Used when `premark` is false or any input module array is non-persistent. */
 static inline lean_object * mk_assoc_cons(
         lean_object * k, lean_object * v, lean_object * tail, bool premark) {
     lean_object * node = lean_alloc_ctor(1, 3, 0);
@@ -248,17 +353,17 @@ static inline size_t log2_pow2(size_t v) {
 struct const_entry {
     lean_object * cname;
     lean_object * cinfo;
-    uint64_t      hash;
     uint32_t      mod_idx;
     uint32_t      entry_idx;
     uint32_t      bucket;
+    uint16_t      tag;
 };
 
 struct idx_entry {
     lean_object * cname;
-    uint64_t      hash;
     uint32_t      mod_idx;
     uint32_t      bucket;
+    uint16_t      tag;
 };
 #endif
 
@@ -305,16 +410,37 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
     lean_object ** cb_ptr = lean_array_cptr(const_buckets);
     lean_object ** ib_ptr = lean_array_cptr(idx_buckets);
 
-    size_t num_threads = 1;
-#if defined(LEAN_MULTI_THREAD)
-    // Count total constants for balanced thread partitioning.
+    // Pre-scan module arrays once: count constants AND check transitive persistence at module
+    // granularity (10k array header reads instead of ~900k cold `.olean` `ConstantInfo` faults).
+    // `CompactedRegion` and `lean_mark_persistent` are strictly transitive, so `is_immortal(arr)`
+    // proves every element of `arr` is immortal (`scalar || m_rc == 0`).
     size_t total_consts = 0;
+    bool all_const_immortal = premark;
+    bool all_idx_immortal = premark && (mod_n <= LEAN_MAX_SMALL_NAT);
     for (size_t m = 0; m < mod_n; m++) {
         b_obj_arg data = lean_array_get_core(o_module_data, m);
-        size_t nc = lean_array_size(lean_ctor_get(data, 1));
-        size_t ni = lean_array_size(lean_ctor_get(data, 2));
+        b_obj_arg cnames = lean_ctor_get(data, 1);
+        b_obj_arg cinfos = lean_ctor_get(data, 2);
+        size_t nc = lean_array_size(cnames);
+        size_t ni = lean_array_size(cinfos);
         total_consts += (nc < ni ? nc : ni);
+        if (all_const_immortal && (!is_immortal(cnames) || !is_immortal(cinfos))) {
+            all_const_immortal = false;
+        }
+        if (all_idx_immortal) {
+            if (!is_immortal(cnames)) {
+                all_idx_immortal = false;
+            } else if (m < ir_n) {
+                b_obj_arg extras = lean_ctor_get(lean_array_get_core(o_ir_data, m), 3);
+                if (!is_immortal(extras)) {
+                    all_idx_immortal = false;
+                }
+            }
+        }
     }
+
+    size_t num_threads = 1;
+#if defined(LEAN_MULTI_THREAD)
     if (!lean_is_single_threaded() && total_consts >= 4096 && mod_n >= 4) {
         unsigned hw = hardware_concurrency();
         if (hw >= 8 && num_const_buckets >= 512 && num_idx_buckets >= 512) num_threads = 8;
@@ -322,6 +448,7 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
         else if (hw >= 2 && num_const_buckets >= 128 && num_idx_buckets >= 128) num_threads = 2;
     }
 #endif
+    (void)total_consts;
 
     size_t total_const_size = 0;
     size_t total_idx_size = 0;
@@ -332,27 +459,39 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
         for (size_t i = 0; i < num_const_buckets; i++) cb_ptr[i] = nil;
         for (size_t i = 0; i < num_idx_buckets; i++) ib_ptr[i] = nil;
 
+        std::vector<bucket_filter> c_filt(num_const_buckets, bucket_filter{0, 0, 0, 0});
+        std::vector<bucket_filter> i_filt(num_idx_buckets, bucket_filter{0, 0, 0, 0});
+
         for (size_t m = 0; m < mod_n; m++) {
             b_obj_arg data = lean_array_get_core(o_module_data, m);
             b_obj_arg cnames = lean_ctor_get(data, 1);
             b_obj_arg cinfos = lean_ctor_get(data, 2);
             size_t n = std::min(lean_array_size(cnames), lean_array_size(cinfos));
-            lean_object * const mod_obj = lean_usize_to_nat(m);
+            lean_object * const mod_obj =
+                all_idx_immortal ? lean_box(m) : lean_usize_to_nat(m);
             for (size_t j = 0; j < n; j++) {
+                if (j + 4 < n) {
+                    prefetch_read(lean_array_get_core(cnames, j + 4));
+                }
                 lean_object * cname = lean_array_get_core(cnames, j);
                 lean_object * cinfo = lean_array_get_core(cinfos, j);
                 uint64_t h = lean_name_hash(cname);
                 uint64_t sh = scramble_hash(h);
+                uint16_t tag = name_hash_tag(h);
                 size_t cb = static_cast<size_t>(sh) & const_mask;
-                if (LEAN_UNLIKELY(bucket_contains_name(cb_ptr[cb], cname, h))) {
+                if (LEAN_UNLIKELY(bucket_has_or_record(cb_ptr[cb], c_filt[cb], cname, tag))) {
                     all_dups.push_back({static_cast<uint32_t>(m), static_cast<uint32_t>(j), cname, cinfo});
                 } else {
-                    cb_ptr[cb] = mk_assoc_cons(cname, cinfo, cb_ptr[cb], premark);
+                    cb_ptr[cb] = all_const_immortal
+                        ? mk_assoc_cons_immortal(cname, cinfo, cb_ptr[cb])
+                        : mk_assoc_cons(cname, cinfo, cb_ptr[cb], premark);
                     total_const_size++;
                 }
                 size_t ib = static_cast<size_t>(sh) & idx_mask;
-                if (!bucket_contains_name(ib_ptr[ib], cname, h)) {
-                    ib_ptr[ib] = mk_assoc_cons(cname, mod_obj, ib_ptr[ib], premark);
+                if (!bucket_has_or_record(ib_ptr[ib], i_filt[ib], cname, tag)) {
+                    ib_ptr[ib] = all_idx_immortal
+                        ? mk_assoc_cons_immortal(cname, mod_obj, ib_ptr[ib])
+                        : mk_assoc_cons(cname, mod_obj, ib_ptr[ib], premark);
                     total_idx_size++;
                 }
             }
@@ -361,16 +500,24 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
                 b_obj_arg extras = lean_ctor_get(ir, 3);
                 size_t en = lean_array_size(extras);
                 for (size_t j = 0; j < en; j++) {
+                    if (j + 4 < en) {
+                        prefetch_read(lean_array_get_core(extras, j + 4));
+                    }
                     lean_object * ename = lean_array_get_core(extras, j);
                     uint64_t h = lean_name_hash(ename);
+                    uint16_t tag = name_hash_tag(h);
                     size_t ib = static_cast<size_t>(scramble_hash(h)) & idx_mask;
-                    if (!bucket_contains_name(ib_ptr[ib], ename, h)) {
-                        ib_ptr[ib] = mk_assoc_cons(ename, mod_obj, ib_ptr[ib], premark);
+                    if (!bucket_has_or_record(ib_ptr[ib], i_filt[ib], ename, tag)) {
+                        ib_ptr[ib] = all_idx_immortal
+                            ? mk_assoc_cons_immortal(ename, mod_obj, ib_ptr[ib])
+                            : mk_assoc_cons(ename, mod_obj, ib_ptr[ib], premark);
                         total_idx_size++;
                     }
                 }
             }
-            lean_dec(mod_obj);
+            if (!all_idx_immortal) {
+                lean_dec(mod_obj);
+            }
         }
     } else {
 #if defined(LEAN_MULTI_THREAD)
@@ -398,7 +545,8 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
             while (next_t <= num_threads) mod_bounds[next_t++] = mod_n;
         }
 
-        // Stage 1: Parallel hash extraction & shard scatter (1 touch per .olean Name).
+        // Stage 1: Parallel hash extraction & shard scatter (1 touch per .olean Name,
+        // zero touches of cold `.olean` `ConstantInfo` objects).
         std::vector<std::vector<std::vector<const_entry>>> c_bufs(
             num_threads, std::vector<std::vector<const_entry>>(num_threads));
         std::vector<std::vector<std::vector<idx_entry>>> i_bufs(
@@ -421,24 +569,32 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
                 size_t n = std::min(lean_array_size(cnames), lean_array_size(cinfos));
                 uint32_t const m32 = static_cast<uint32_t>(m);
                 for (size_t j = 0; j < n; j++) {
+                    if (j + 4 < n) {
+                        prefetch_read(lean_array_get_core(cnames, j + 4));
+                    }
                     lean_object * cname = lean_array_get_core(cnames, j);
                     lean_object * cinfo = lean_array_get_core(cinfos, j);
                     uint64_t h = lean_name_hash(cname);
                     uint64_t sh = scramble_hash(h);
+                    uint16_t tag = name_hash_tag(h);
                     uint32_t cb = static_cast<uint32_t>(static_cast<size_t>(sh) & const_mask);
                     uint32_t ib = static_cast<uint32_t>(static_cast<size_t>(sh) & idx_mask);
-                    my_c[cb >> c_shift].push_back({cname, cinfo, h, m32, static_cast<uint32_t>(j), cb});
-                    my_i[ib >> i_shift].push_back({cname, h, m32, ib});
+                    my_c[cb >> c_shift].push_back({cname, cinfo, m32, static_cast<uint32_t>(j), cb, tag});
+                    my_i[ib >> i_shift].push_back({cname, m32, ib, tag});
                 }
                 if (m < ir_n) {
                     b_obj_arg ir = lean_array_get_core(o_ir_data, m);
                     b_obj_arg extras = lean_ctor_get(ir, 3);
                     size_t en = lean_array_size(extras);
                     for (size_t j = 0; j < en; j++) {
+                        if (j + 4 < en) {
+                            prefetch_read(lean_array_get_core(extras, j + 4));
+                        }
                         lean_object * ename = lean_array_get_core(extras, j);
                         uint64_t h = lean_name_hash(ename);
+                        uint16_t tag = name_hash_tag(h);
                         uint32_t ib = static_cast<uint32_t>(static_cast<size_t>(scramble_hash(h)) & idx_mask);
-                        my_i[ib >> i_shift].push_back({ename, h, m32, ib});
+                        my_i[ib >> i_shift].push_back({ename, m32, ib, tag});
                     }
                 }
             }
@@ -455,6 +611,9 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
         }
 
         // Stage 2: Parallel disjoint-shard bucket construction in exact ascending (modIdx, entryIdx) order.
+        // Uses a per-shard L2-resident `bucket_filter` + module-level immortal fast path so Stage 2
+        // faults zero cold `.olean` `ConstantInfo` pages and dereferences zero cold `.olean` `Name`s
+        // on ~99.9% of bucket collisions.
         std::vector<size_t> shard_c_sizes(num_threads, 0);
         std::vector<size_t> shard_i_sizes(num_threads, 0);
         std::vector<std::vector<dup_entry>> shard_dups(num_threads);
@@ -469,29 +628,89 @@ extern "C" LEAN_EXPORT obj_res lean_turbo_build_import_constants(
             size_t const i_hi = i_lo + i_shard_len;
             for (size_t i = i_lo; i < i_hi; i++) ib_ptr[i] = nil;
 
+            std::vector<bucket_filter> filt(c_shard_len, bucket_filter{0, 0, 0, 0});
+            bucket_filter * c_filt = filt.data();
+
             size_t c_sz = 0;
             auto & my_dups = shard_dups[s];
             for (size_t t = 0; t < num_threads; t++) {
                 auto const & vec = c_bufs[t][s];
-                for (const_entry const & e : vec) {
-                    if (LEAN_UNLIKELY(bucket_contains_name(cb_ptr[e.bucket], e.cname, e.hash))) {
-                        my_dups.push_back({e.mod_idx, e.entry_idx, e.cname, e.cinfo});
-                    } else {
-                        cb_ptr[e.bucket] = mk_assoc_cons(e.cname, e.cinfo, cb_ptr[e.bucket], premark);
-                        c_sz++;
+                size_t const vsz = vec.size();
+                const_entry const * const data = vec.data();
+                if (all_const_immortal) {
+                    for (size_t idx = 0; idx < vsz; idx++) {
+                        if (idx + 8 < vsz) {
+                            uint32_t const nb = data[idx + 8].bucket;
+                            prefetch_write(&cb_ptr[nb]);
+                            prefetch_write(&c_filt[nb - c_lo]);
+                        }
+                        const_entry const & e = data[idx];
+                        size_t const b = static_cast<size_t>(e.bucket);
+                        if (LEAN_UNLIKELY(bucket_has_or_record(cb_ptr[b], c_filt[b - c_lo], e.cname, e.tag))) {
+                            my_dups.push_back({e.mod_idx, e.entry_idx, e.cname, e.cinfo});
+                        } else {
+                            cb_ptr[b] = mk_assoc_cons_immortal(e.cname, e.cinfo, cb_ptr[b]);
+                            c_sz++;
+                        }
+                    }
+                } else {
+                    for (size_t idx = 0; idx < vsz; idx++) {
+                        if (idx + 8 < vsz) {
+                            uint32_t const nb = data[idx + 8].bucket;
+                            prefetch_write(&cb_ptr[nb]);
+                            prefetch_write(&c_filt[nb - c_lo]);
+                        }
+                        const_entry const & e = data[idx];
+                        size_t const b = static_cast<size_t>(e.bucket);
+                        if (LEAN_UNLIKELY(bucket_has_or_record(cb_ptr[b], c_filt[b - c_lo], e.cname, e.tag))) {
+                            my_dups.push_back({e.mod_idx, e.entry_idx, e.cname, e.cinfo});
+                        } else {
+                            cb_ptr[b] = mk_assoc_cons(e.cname, e.cinfo, cb_ptr[b], premark);
+                            c_sz++;
+                        }
                     }
                 }
             }
             shard_c_sizes[s] = c_sz;
 
+            filt.assign(i_shard_len, bucket_filter{0, 0, 0, 0});
+            bucket_filter * i_filt = filt.data();
+
             size_t i_sz = 0;
             for (size_t t = 0; t < num_threads; t++) {
                 auto const & vec = i_bufs[t][s];
-                for (idx_entry const & e : vec) {
-                    if (!bucket_contains_name(ib_ptr[e.bucket], e.cname, e.hash)) {
-                        lean_object * mod_obj = lean_box(static_cast<size_t>(e.mod_idx));
-                        ib_ptr[e.bucket] = mk_assoc_cons(e.cname, mod_obj, ib_ptr[e.bucket], premark);
-                        i_sz++;
+                size_t const vsz = vec.size();
+                idx_entry const * const data = vec.data();
+                if (all_idx_immortal) {
+                    for (size_t idx = 0; idx < vsz; idx++) {
+                        if (idx + 8 < vsz) {
+                            uint32_t const nb = data[idx + 8].bucket;
+                            prefetch_write(&ib_ptr[nb]);
+                            prefetch_write(&i_filt[nb - i_lo]);
+                        }
+                        idx_entry const & e = data[idx];
+                        size_t const b = static_cast<size_t>(e.bucket);
+                        if (!bucket_has_or_record(ib_ptr[b], i_filt[b - i_lo], e.cname, e.tag)) {
+                            lean_object * mod_obj = lean_box(static_cast<size_t>(e.mod_idx));
+                            ib_ptr[b] = mk_assoc_cons_immortal(e.cname, mod_obj, ib_ptr[b]);
+                            i_sz++;
+                        }
+                    }
+                } else {
+                    for (size_t idx = 0; idx < vsz; idx++) {
+                        if (idx + 8 < vsz) {
+                            uint32_t const nb = data[idx + 8].bucket;
+                            prefetch_write(&ib_ptr[nb]);
+                            prefetch_write(&i_filt[nb - i_lo]);
+                        }
+                        idx_entry const & e = data[idx];
+                        size_t const b = static_cast<size_t>(e.bucket);
+                        if (!bucket_has_or_record(ib_ptr[b], i_filt[b - i_lo], e.cname, e.tag)) {
+                            lean_object * mod_obj = lean_usize_to_nat(static_cast<size_t>(e.mod_idx));
+                            ib_ptr[b] = mk_assoc_cons(e.cname, mod_obj, ib_ptr[b], premark);
+                            lean_dec(mod_obj);
+                            i_sz++;
+                        }
                     }
                 }
             }

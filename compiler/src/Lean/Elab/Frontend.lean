@@ -187,13 +187,28 @@ private def stampArtifacts (arts : ModuleArtifacts) : IO (Array ArtifactStamp) :
     let md ← path.metadata
     return { size := md.byteSize.toNat, sec := md.modified.sec, nsec := md.modified.nsec.toNat }
 
-private def checkArtifactStamps (arts : ModuleArtifacts) (stamps : Array ArtifactStamp) :
-    IO Unit := do
-  for path in arts.oleanParts ++ arts.irParts, stamp in stamps do
+private def checkOneStamp (path : System.FilePath) (stamps : Array ArtifactStamp) (idx : Nat) :
+    IO Nat := do
+  if let some stamp := stamps[idx]? then
     let md ← path.metadata
     if md.byteSize.toNat != stamp.size || md.modified.sec != stamp.sec
         || md.modified.nsec.toNat != stamp.nsec then
       throw <| IO.userError s!"snapshot dependency '{path}' changed since the snapshot was saved"
+  return idx + 1
+
+private def checkArtifactStamps (arts : ModuleArtifacts) (stamps : Array ArtifactStamp) :
+    IO Unit := do
+  let mut idx := 0
+  if let some mFile := arts.olean? then
+    idx ← checkOneStamp mFile stamps idx
+    if let some sFile := arts.oleanServer? then
+      idx ← checkOneStamp sFile stamps idx
+      if let some pFile := arts.oleanPrivate? then
+        idx ← checkOneStamp pFile stamps idx
+  if let some irSigFile := arts.irSig? then
+    idx ← checkOneStamp irSigFile stamps idx
+    if let some irFile := arts.ir? then
+      let _ ← checkOneStamp irFile stamps idx
 
 /-- Checks every dependency stamp of `deps`, striped over up to eight threads. -/
 private def checkIncrDeps (deps : IncrDeps) : IO Unit := do
@@ -316,7 +331,9 @@ private def readCompressedPath (b : ByteArray) (pos : Nat) (prev : ByteArray) :
   let (pfx, pos) ← readU16LE b pos
   let (sfxLen, pos) ← readU32LE b pos
   guard (pfx ≤ prev.size && pos + sfxLen ≤ b.size)
-  let cur := prev.extract 0 pfx ++ b.extract pos (pos + sfxLen)
+  let buf := ByteArray.emptyWithCapacity (pfx + sfxLen)
+  let buf := if pfx == 0 then buf else prev.copySlice 0 buf 0 pfx false
+  let cur := if sfxLen == 0 then buf else b.copySlice pos buf pfx sfxLen false
   let s ← String.fromUTF8? cur
   return (⟨s⟩, cur, pos + sfxLen)
 
@@ -395,19 +412,8 @@ private def writeIncrDepsBin (depsFile : System.FilePath) (deps : IncrDeps) : IO
   let jsonStamp ← stampFile depsFile
   IO.FS.writeBinFile (depsFile.addExtension "bin") (encodeIncrDepsBin jsonStamp deps)
 
-private def parseIncrDeps (depsFile : System.FilePath) : IO IncrDeps := do
-  let binFile := depsFile.addExtension "bin"
-  let binBytes? ← try
-    pure (some (← IO.FS.readBinFile binFile))
-  catch
-    | .noFileOrDirectory .. => pure none
-    | _ => pure none
-  if let some binBytes := binBytes? then
-    let jsonStamp? ← try pure (some (← stampFile depsFile)) catch _ => pure none
-    if let some jsonStamp := jsonStamp? then
-      if let some deps := decodeIncrDepsBin binBytes (some jsonStamp) then
-        return deps
-  let rawBytes ← IO.FS.readBinFile depsFile
+private def parseIncrDepsRawBytes (depsFile : System.FilePath) (rawBytes : ByteArray) :
+    IO IncrDeps := do
   if hasDepsBinMagic rawBytes then
     if let some deps := decodeIncrDepsBin rawBytes none then
       return deps
@@ -421,6 +427,39 @@ private def parseIncrDeps (depsFile : System.FilePath) : IO IncrDeps := do
     match (fromJson? json : Except String (Array ModuleArtifacts)) with
     | .ok artifacts => return { artifacts }
     | .error _ => throw <| IO.userError s!"failed to parse snapshot deps file {depsFile}: {e}"
+
+private def tryReadDepsBin (depsFile : System.FilePath) (jsonStamp : ArtifactStamp) :
+    IO (Option IncrDeps) := do
+  let binFile := depsFile.addExtension "bin"
+  let binBytes? ← try
+    pure (some (← IO.FS.readBinFile binFile))
+  catch
+    | .noFileOrDirectory .. => pure none
+    | _ => pure none
+  return binBytes?.bind fun binBytes => decodeIncrDepsBin binBytes (some jsonStamp)
+
+/-- Parses `<snapshot>.deps` (preferring the compact `<snapshot>.deps.bin` sidecar when stamped
+against the JSON file). When `preferImageSidecar` is `false` (mmap load of a packed image), a tiny
+`{"image":true}` JSON skips decoding `.deps.bin` completely so `checkIncrDeps` reads the zero-copy
+mmapped `data.deps` directly. -/
+private def parseIncrDeps (depsFile : System.FilePath) (preferImageSidecar : Bool := true) :
+    IO IncrDeps := do
+  let jsonStamp? ← try pure (some (← stampFile depsFile)) catch _ => pure none
+  if let some jsonStamp := jsonStamp? then
+    -- Packed images write a tiny `{"image":true}` JSON (≤ 256 bytes). Reading it directly avoids
+    -- decoding ~11k paths from `.deps.bin` on mmap loads where `CompactedRegion.read` is a single
+    -- 0.1 ms `mmap` and `data.deps` is already pre-decoded inside the mapped image.
+    if jsonStamp.size ≤ 256 then
+      let rawBytes ← IO.FS.readBinFile depsFile
+      let deps ← parseIncrDepsRawBytes depsFile rawBytes
+      if deps.image && deps.artifacts.isEmpty && preferImageSidecar then
+        if let some sidecarDeps ← tryReadDepsBin depsFile jsonStamp then
+          return sidecarDeps
+      return deps
+    if let some sidecarDeps ← tryReadDepsBin depsFile jsonStamp then
+      return sidecarDeps
+  let rawBytes ← IO.FS.readBinFile depsFile
+  parseIncrDepsRawBytes depsFile rawBytes
 
 /--
 Assembles `ModuleArtifacts`, the `--incr-save` helper file's format, from flat regions so that
@@ -480,10 +519,11 @@ Loads a snapshot saved by `--incr-(header-)save`, or an image packed by `packInc
 -/
 private unsafe def loadIncrSnapshot (fname : System.FilePath) (inMemory := false) :
     IO (IncrSnapshot × Option CompactedRegion) := do
-  let deps ← parseIncrDeps (fname.addExtension "deps")
+  let deps ← parseIncrDeps (fname.addExtension "deps") (preferImageSidecar := inMemory)
   if deps.image then
-    -- Pre-validate dependency stamps from `<image>.deps.bin` before mapping or copying a multi-GB
-    -- `inMemory` image. Legacy images without sidecar stamps fall back to checking `data.deps`.
+    -- For `inMemory` loads, pre-validate dependency stamps from `<image>.deps.bin` before copying
+    -- a multi-GB image into RAM. For `mmap` loads, `CompactedRegion.read` is a single `mmap`
+    -- syscall and checking `data.deps` directly avoids decoding ~11k paths from `.deps.bin`.
     let preChecked := !deps.artifacts.isEmpty
     if preChecked then
       checkIncrDeps deps

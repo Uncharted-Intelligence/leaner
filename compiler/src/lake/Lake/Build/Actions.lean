@@ -27,10 +27,10 @@ open Lean hiding SearchPath
 
 namespace Lake
 
-public def compileLeanModuleWithSetupJson
+public def compileLeanModuleWithSetupWriter
   (leanFile relLeanFile : FilePath)
   (setup : ModuleSetup) (setupFile : FilePath)
-  (setupJson? : Option String)
+  (setupWriter? : Option (IO.FS.Handle → IO Unit))
   (arts : ModuleArtifacts)
   (leanArgs : Array String := #[])
   (leanPath : SearchPath := [])
@@ -54,10 +54,11 @@ public def compileLeanModuleWithSetupJson
     createParentDirs bcFile
     args := args ++ #["-b", bcFile.toString]
   createParentDirs setupFile
-  let setupJson := match setupJson? with
-    | some encoded => encoded
-    | none => (toJson setup).compress
-  IO.FS.writeFile setupFile setupJson
+  match setupWriter? with
+  | some writeSetup =>
+    IO.FS.withFile setupFile .write writeSetup
+  | none =>
+    IO.FS.writeFile setupFile (toJson setup).compress
   args := args ++ #["--setup", setupFile.toString]
   args := args.push "--json"
   withLogErrorPos do
@@ -112,6 +113,19 @@ public def compileLeanModuleWithSetupJson
         if let some oleanFile := arts.olean? then
           removeFileIfExists oleanFile
         throw e
+
+public def compileLeanModuleWithSetupJson
+  (leanFile relLeanFile : FilePath)
+  (setup : ModuleSetup) (setupFile : FilePath)
+  (setupJson? : Option String)
+  (arts : ModuleArtifacts)
+  (leanArgs : Array String := #[])
+  (leanPath : SearchPath := [])
+  (lean : FilePath := "lean")
+  (leanir : FilePath := "leanir")
+: LogIO Unit :=
+  let writer? := setupJson?.map fun encoded h => h.putStr encoded
+  compileLeanModuleWithSetupWriter leanFile relLeanFile setup setupFile writer? arts leanArgs leanPath lean leanir
 
 public def compileLeanModule
   (leanFile relLeanFile : FilePath)

@@ -1341,11 +1341,18 @@ private def lazyExtSlotSentinel : NonScalar :=
 @[extern "lean_turbo_is_lazy_ext_slot"]
 private opaque isLazyExtSlot (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
 
+@[extern "lean_turbo_is_lazy_ext_slot_forced"]
+private opaque isLazyExtSlotForced (slot : @& EnvExtensionState) (sentinel : @& NonScalar) : Bool
+
 /-- Stage0-safe O(1) lazy-slot check: in `stage0`, `Internal.isStage0 ()` is `true` so the
 interpreter never touches the new `lean_turbo_is_lazy_ext_slot` extern; in `stage1`, it
 constant-folds to `false` with zero runtime overhead. -/
 @[inline] private def isLazyExtSlotSafe (slot : @& EnvExtensionState) : Bool :=
   if Internal.isStage0 () then false else isLazyExtSlot slot lazyExtSlotSentinel
+
+/-- Stage0-safe O(1) check whether a `LazyExtSlot` has already been evaluated. -/
+@[inline] private def isLazyExtSlotForcedSafe (slot : @& EnvExtensionState) : Bool :=
+  if Internal.isStage0 () then false else isLazyExtSlotForced slot lazyExtSlotSentinel
 
 /--
 Private wrapper stored in `Kernel.Environment.extensions[idx]` for Tier-2 pure persistent extensions
@@ -1494,7 +1501,11 @@ private unsafe def modifyLazyOrForcedImpl {σ : Type} (ext : EnvExtension σ)
     exts.modify ext.idx fun slot =>
       if isLazyExtSlotSafe slot then
         match (unsafeCast slot : LazyExtSlot) with
-        | .lazy importedEntries thunk parent? _ => onLazy importedEntries thunk parent? slot
+        | .lazy importedEntries thunk parent? _ =>
+          if isLazyExtSlotForcedSafe slot then
+            unsafeCast (onForced (unsafeCast thunk.get))
+          else
+            onLazy importedEntries thunk parent? slot
         | .dummy => slot
       else
         unsafeCast (onForced (unsafeCast slot))
@@ -3120,24 +3131,60 @@ private def finalizeImportCore (s : ImportState) (imports : Array Import) (opts 
     realizeMapRef := (← IO.mkRef {})
   } }
 
+private def forceLazyArrParallel (exts : Array EnvExtensionState) : Array EnvExtensionState := Id.run do
+  let mut lazyIdxs : Array Nat := #[]
+  for h : i in 0...exts.size do
+    if isLazyExtSlotSafe exts[i] then
+      lazyIdxs := lazyIdxs.push i
+  if lazyIdxs.isEmpty then
+    return exts
+  let hw := (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  let numWorkers := min (min hw 8) (lazyIdxs.size / 4)
+  if numWorkers ≤ 1 then
+    let mut out := exts
+    for idx in lazyIdxs do
+      out := out.set! idx (unsafe forceLazySlotIfNeeded out[idx]!)
+    return out
+  -- Striped partitioning spreads the few heavy Tier-2 extensions (`funProp`, `grind`, `aesop`,
+  -- `match`, `normCast`, `gcongr`) evenly across cores.
+  let forceStripe (w : Nat) : Array (Nat × EnvExtensionState) := Id.run do
+    let mut acc := Array.emptyWithCapacity ((lazyIdxs.size + numWorkers - 1) / numWorkers)
+    let mut k := w
+    while k < lazyIdxs.size do
+      let idx := lazyIdxs[k]!
+      acc := acc.push (idx, unsafe forceLazySlotIfNeeded exts[idx]!)
+      k := k + numWorkers
+    return acc
+  let mut tasks : Array (Task (Array (Nat × EnvExtensionState))) :=
+    Array.emptyWithCapacity (numWorkers - 1)
+  for w in 1...numWorkers do
+    let workerId := w
+    tasks := tasks.push (Task.spawn (prio := .default) fun _ => forceStripe workerId)
+  let localRes := forceStripe 0
+  let mut out := exts
+  for (idx, forced) in localRes do
+    out := out.set! idx forced
+  for t in tasks do
+    for (idx, forced) in t.get do
+      out := out.set! idx forced
+  return out
+
 private def forceLazyExtensionsCore (env : Environment) : Environment :=
-  let forceArr (exts : Array EnvExtensionState) : Array EnvExtensionState :=
-    if exts.any (fun slot => isLazyExtSlotSafe slot) then
-      exts.map fun slot => unsafe forceLazySlotIfNeeded slot
-    else exts
-  let privExts := forceArr env.base.private.extensions
+  let privExts := forceLazyArrParallel env.base.private.extensions
   let irExts :=
     if unsafe ptrEq env.base.private.irBaseExts env.base.private.extensions then privExts
-    else forceArr env.base.private.irBaseExts
+    else forceLazyArrParallel env.base.private.irBaseExts
   let srvExts :=
     if unsafe ptrEq env.serverBaseExts env.base.private.extensions then privExts
-    else forceArr env.serverBaseExts
-  let pubExts := forceArr env.base.public.extensions
+    else forceLazyArrParallel env.serverBaseExts
+  let pubExts :=
+    if unsafe ptrEq env.base.public.extensions env.base.private.extensions then privExts
+    else forceLazyArrParallel env.base.public.extensions
   let checked := env.checked.map (sync := true) fun (kenv : Kernel.Environment) =>
     if unsafe ptrEq kenv.extensions env.base.private.extensions then
       { kenv with extensions := privExts, irBaseExts := irExts }
     else
-      { kenv with extensions := forceArr kenv.extensions, irBaseExts := forceArr kenv.irBaseExts }
+      { kenv with extensions := forceLazyArrParallel kenv.extensions, irBaseExts := forceLazyArrParallel kenv.irBaseExts }
   { env with
     base.private.extensions := privExts
     base.private.irBaseExts := irExts
@@ -3146,12 +3193,19 @@ private def forceLazyExtensionsCore (env : Environment) : Environment :=
     checked }
 
 /-- Forces all deferred lazy environment extension slots in `env` (and its `importRealizationCtx?`)
-into ordinary `PersistentEnvExtensionState`s. Called before serializing `env` to a snapshot region. -/
+into ordinary `PersistentEnvExtensionState`s (in parallel across cores when many slots are lazy).
+Called before serializing `env` to a snapshot region and before forking multi-worker pools. -/
 def Environment.forceLazyExtensions (env : Environment) : Environment :=
   let env' := forceLazyExtensionsCore env
   { env' with
     importRealizationCtx? := env'.importRealizationCtx?.map fun ctx =>
       { ctx with env := unsafe unsafeCast (forceLazyExtensionsCore (unsafe unsafeCast ctx.env)) } }
+
+/-- Parallel pre-forcing of deferred lazy environment extensions before `Runtime.markPersistent`
+and `fork()` in multi-worker pools, so workers share forced extension states copy-on-write
+without post-fork thunk duplication or per-request `mapLazySlotThunk` overhead. -/
+def Environment.forceHotPoolExtensions (env : Environment) : Environment :=
+  env.forceLazyExtensions
 
 /--
 Constructs environment from `importModulesCore` results.

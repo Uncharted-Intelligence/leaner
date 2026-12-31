@@ -309,6 +309,64 @@ def expandCodeDecls (decls : Array (CodeDecl .pure)) (body : LetValue .pure) : C
     termination_by values.size - i
   return go 0 #[]
 
+private unsafe def sameExprUnsafe (a b : @& Expr) : Bool := ptrEq a b
+
+@[implemented_by sameExprUnsafe]
+private def sameExpr (_a _b : @& Expr) : Bool := false
+
+/--
+Pure head-beta reduction and unused-let elimination matching
+`Meta.transform (usedLetOnly := true)` with `pre e := if e.isHeadBetaTarget then .visit e.headBeta else .continue`,
+without constructing a `MetaM` state per specialization candidate.
+-/
+private partial def headBetaAll (input : Expr) : Expr :=
+  (visit input).run' {}
+where
+  visit (e : Expr) : StateM (Std.HashMap ExprStructEq Expr) Expr := do
+    match e with
+    | .bvar _ | .fvar _ | .mvar _ | .sort _ | .const _ _ | .lit _ => return e
+    | _ =>
+      if let some r := (← get)[{ val := e : ExprStructEq }]? then
+        return r
+      let r ←
+        if e.isHeadBetaTarget then
+          visit e.headBeta
+        else
+          match e with
+          | .forallE _ d b _ =>
+            let d' ← visit d
+            let b' ← visit b
+            pure (e.updateForallE! d' b')
+          | .lam _ d b _ =>
+            let d' ← visit d
+            let b' ← visit b
+            pure (e.updateLambdaE! d' b')
+          | .letE _ t v b _ =>
+            let b' ← visit b
+            if !b'.hasLooseBVar 0 then
+              pure (b'.lowerLooseBVars 1 1)
+            else
+              let t' ← visit t
+              let v' ← visit v
+              pure (e.updateLetE! t' v' b')
+          | .app .. =>
+            e.withApp fun f args => do
+              let f' ← visit f
+              let mut changed := !sameExpr f f'
+              let mut args' := args
+              for h : i in *...args.size do
+                let arg := args[i]
+                let arg' ← visit arg
+                if !sameExpr arg arg' then
+                  changed := true
+                  args' := args'.set! i arg'
+              pure (if changed then mkAppN f' args' else e)
+          | .mdata _ b => pure (e.updateMData! (← visit b))
+          | .proj _ _ b => pure (e.updateProj! (← visit b))
+          | _ => pure e
+      modify fun s => s.insert { val := e : ExprStructEq } r
+      return r
+
 /--
 Create the "key" that uniquely identifies a code specialization.
 `params` and `decls` are the declarations collected by the `collect` function above.
@@ -321,13 +379,7 @@ def mkKey (params : Array (Param .pure)) (decls : Array (CodeDecl .pure)) (body 
   let key := ToExpr.run do
     ToExpr.withParams params do
       ToExpr.mkLambdaM params (← ToExpr.abstractM body)
-  let pre e := do
-    -- beta reduce if possible
-    if e.isHeadBetaTarget then
-      return .visit e.headBeta
-    else
-      return .continue
-  let key ← Meta.MetaM.run' <| Meta.transform (usedLetOnly := true) key pre
+  let key := headBetaAll key
   return normLevelParams key
 
 open Internalize in

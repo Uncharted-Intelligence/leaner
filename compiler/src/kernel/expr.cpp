@@ -175,13 +175,15 @@ expr mk_lit(literal const & l) {
 
 extern "C" object * lean_expr_mk_mdata(obj_arg m, obj_arg e);
 expr mk_mdata(kvmap const & m, expr const & e) {
+    object * e_raw = e.raw();
     uint64_t eData = get_data(e);
     uint32_t d_raw = get_approx_depth_raw(eData) + 1;
     uint64_t h = lean_uint64_mix_hash(static_cast<uint64_t>(d_raw), static_cast<uint64_t>(static_cast<uint32_t>(eData)));
     uint64_t d = pack_expr_data(h, get_bvar_range_raw(eData), d_raw, eData & (15ULL << 40));
     object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::MData), 2, 8);
     lean_ctor_set(o, 0, m.to_obj_arg());
-    lean_ctor_set(o, 1, e.to_obj_arg());
+    lean_inc_ref(e_raw);
+    lean_ctor_set(o, 1, e_raw);
     lean_ctor_set_uint64(o, 2 * sizeof(object *), d);
     expr r(o);
     lean_assert(get_data(r) == get_data(expr(lean_expr_mk_mdata(m.to_obj_arg(), e.to_obj_arg()))));
@@ -190,6 +192,7 @@ expr mk_mdata(kvmap const & m, expr const & e) {
 
 extern "C" object * lean_expr_mk_proj(obj_arg s, obj_arg idx, obj_arg e);
 expr mk_proj(name const & s, nat const & idx, expr const & e) {
+    object * e_raw = e.raw();
     uint64_t eData = get_data(e);
     uint32_t d_raw = get_approx_depth_raw(eData) + 1;
     uint64_t h = lean_uint64_mix_hash(
@@ -201,7 +204,8 @@ expr mk_proj(name const & s, nat const & idx, expr const & e) {
     object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::Proj), 3, 8);
     lean_ctor_set(o, 0, s.to_obj_arg());
     lean_ctor_set(o, 1, idx.to_obj_arg());
-    lean_ctor_set(o, 2, e.to_obj_arg());
+    lean_inc_ref(e_raw);
+    lean_ctor_set(o, 2, e_raw);
     lean_ctor_set_uint64(o, 3 * sizeof(object *), d);
     expr r(o);
     lean_assert(get_data(r) == get_data(expr(lean_expr_mk_proj(s.to_obj_arg(), idx.to_obj_arg(), e.to_obj_arg()))));
@@ -264,22 +268,28 @@ expr mk_mvar(name const & n) {
 
 extern "C" object * lean_expr_mk_const(obj_arg n, obj_arg ls);
 expr mk_const(name const & n, levels const & ls) {
+    object * n_raw = n.raw();
+    object * ls_raw = ls.raw();
     uint64_t lh = 7ULL;
     uint64_t lflags = 0;
-    object * it = ls.raw();
-    while (!lean_is_scalar(it)) {
-        object * hd = lean_ctor_get(it, 0);
-        uint64_t ld = get_level_data(TO_REF(level, hd));
-        lh = lean_uint64_mix_hash(lh, static_cast<uint64_t>(static_cast<uint32_t>(ld)));
-        lflags |= ld;
-        it = lean_ctor_get(it, 1);
+    if (!lean_is_scalar(ls_raw)) {
+        object * it = ls_raw;
+        do {
+            object * hd = lean_ctor_get(it, 0);
+            uint64_t ld = get_level_data(TO_REF(level, hd));
+            lh = lean_uint64_mix_hash(lh, static_cast<uint64_t>(static_cast<uint32_t>(ld)));
+            lflags |= ld;
+            it = lean_ctor_get(it, 1);
+        } while (!lean_is_scalar(it));
+        lean_inc_ref(ls_raw);
     }
-    uint64_t h = lean_uint64_mix_hash(5ULL, lean_uint64_mix_hash(lean_name_hash(n.raw()), lh));
+    uint64_t h = lean_uint64_mix_hash(5ULL, lean_uint64_mix_hash(lean_name_hash(n_raw), lh));
     uint64_t flags = ((lflags >> 32) & 3ULL) << 42;
     uint64_t d = pack_expr_data(h, 0, 0, flags);
     object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::Const), 2, 8);
-    lean_ctor_set(o, 0, n.to_obj_arg());
-    lean_ctor_set(o, 1, ls.to_obj_arg());
+    lean_inc(n_raw);
+    lean_ctor_set(o, 0, n_raw);
+    lean_ctor_set(o, 1, ls_raw);
     lean_ctor_set_uint64(o, 2 * sizeof(object *), d);
     expr r(o);
     lean_assert(get_data(r) == get_data(expr(lean_expr_mk_const(n.to_obj_arg(), ls.to_obj_arg()))));
@@ -288,10 +298,14 @@ expr mk_const(name const & n, levels const & ls) {
 
 extern "C" object * lean_expr_mk_app(obj_arg f, obj_arg a);
 expr mk_app(expr const & f, expr const & a) {
+    object * f_raw = f.raw();
+    object * a_raw = a.raw();
     uint64_t d = mk_app_data_inline(get_data(f), get_data(a));
     object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::App), 2, 8);
-    lean_ctor_set(o, 0, f.to_obj_arg());
-    lean_ctor_set(o, 1, a.to_obj_arg());
+    lean_inc_ref(f_raw);
+    lean_inc_ref(a_raw);
+    lean_ctor_set(o, 0, f_raw);
+    lean_ctor_set(o, 1, a_raw);
     lean_ctor_set_uint64(o, 2 * sizeof(object *), d);
     expr r(o);
     lean_assert(get_data(r) == get_data(expr(lean_expr_mk_app(f.to_obj_arg(), a.to_obj_arg()))));
@@ -313,6 +327,9 @@ expr mk_sort(level const & l) {
 }
 
 static inline expr mk_binding_core(unsigned tag, name const & n, expr const & t, expr const & e, binder_info bi) {
+    object * n_raw = n.raw();
+    object * t_raw = t.raw();
+    object * e_raw = e.raw();
     uint64_t tData = get_data(t);
     uint64_t bData = get_data(e);
     uint32_t d_raw = std::max(get_approx_depth_raw(tData), get_approx_depth_raw(bData)) + 1;
@@ -324,9 +341,12 @@ static inline expr mk_binding_core(unsigned tag, name const & n, expr const & t,
     uint32_t range = std::max(get_bvar_range_raw(tData), b_range > 0 ? b_range - 1 : 0u);
     uint64_t d = pack_expr_data(h, range, d_raw, (tData | bData) & (15ULL << 40));
     object * o = lean_alloc_ctor(tag, 3, 9);
-    lean_ctor_set(o, 0, n.to_obj_arg());
-    lean_ctor_set(o, 1, t.to_obj_arg());
-    lean_ctor_set(o, 2, e.to_obj_arg());
+    lean_inc(n_raw);
+    lean_inc_ref(t_raw);
+    lean_inc_ref(e_raw);
+    lean_ctor_set(o, 0, n_raw);
+    lean_ctor_set(o, 1, t_raw);
+    lean_ctor_set(o, 2, e_raw);
     lean_ctor_set_uint64(o, 3 * sizeof(object *), d);
     lean_ctor_set_uint8(o, 3 * sizeof(object *) + sizeof(uint64_t), static_cast<uint8>(bi));
     return expr(o);
@@ -353,6 +373,10 @@ expr mk_arrow(expr const & t, expr const & e) {
 
 extern "C" object * lean_expr_mk_let(object * n, object * t, object * v, object * b, uint8 nondep);
 expr mk_let(name const & n, expr const & t, expr const & v, expr const & b, bool nondep) {
+    object * n_raw = n.raw();
+    object * t_raw = t.raw();
+    object * v_raw = v.raw();
+    object * b_raw = b.raw();
     uint64_t tData = get_data(t);
     uint64_t vData = get_data(v);
     uint64_t bData = get_data(b);
@@ -369,10 +393,14 @@ expr mk_let(name const & n, expr const & t, expr const & v, expr const & b, bool
                               b_range > 0 ? b_range - 1 : 0u);
     uint64_t d = pack_expr_data(h, range, d_raw, (tData | vData | bData) & (15ULL << 40));
     object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::Let), 4, 9);
-    lean_ctor_set(o, 0, n.to_obj_arg());
-    lean_ctor_set(o, 1, t.to_obj_arg());
-    lean_ctor_set(o, 2, v.to_obj_arg());
-    lean_ctor_set(o, 3, b.to_obj_arg());
+    lean_inc(n_raw);
+    lean_inc_ref(t_raw);
+    lean_inc_ref(v_raw);
+    lean_inc_ref(b_raw);
+    lean_ctor_set(o, 0, n_raw);
+    lean_ctor_set(o, 1, t_raw);
+    lean_ctor_set(o, 2, v_raw);
+    lean_ctor_set(o, 3, b_raw);
     lean_ctor_set_uint64(o, 4 * sizeof(object *), d);
     lean_ctor_set_uint8(o, 4 * sizeof(object *) + sizeof(uint64_t), nondep ? 1 : 0);
     expr r(o);
@@ -389,15 +417,26 @@ expr mk_Type() { return *g_Type0; }
 // Auxiliary constructors and accessors
 
 expr mk_app(expr const & f, unsigned num_args, expr const * args) {
-    expr r = f;
-    for (unsigned i = 0; i < num_args; i++)
-        r = mk_app(r, args[i]);
-    return r;
+    if (num_args == 0) return f;
+    object * r = f.raw();
+    lean_inc_ref(r);
+    uint64_t rData = get_data(f);
+    for (unsigned i = 0; i < num_args; i++) {
+        object * a_raw = args[i].raw();
+        rData = mk_app_data_inline(rData, get_data(args[i]));
+        object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::App), 2, 8);
+        lean_inc_ref(a_raw);
+        lean_ctor_set(o, 0, r);
+        lean_ctor_set(o, 1, a_raw);
+        lean_ctor_set_uint64(o, 2 * sizeof(object *), rData);
+        r = o;
+    }
+    return expr(r);
 }
 
 expr mk_app(unsigned num_args, expr const * args) {
     lean_assert(num_args >= 2);
-    return mk_app(mk_app(args[0], args[1]), num_args - 2, args+2);
+    return mk_app(args[0], num_args - 1, args + 1);
 }
 
 expr mk_app(expr const & f, list<expr> const & args) {
@@ -407,18 +446,28 @@ expr mk_app(expr const & f, list<expr> const & args) {
 }
 
 expr mk_rev_app(expr const & f, unsigned num_args, expr const * args) {
-    expr r = f;
+    if (num_args == 0) return f;
+    object * r = f.raw();
+    lean_inc_ref(r);
+    uint64_t rData = get_data(f);
     unsigned i = num_args;
     while (i > 0) {
         --i;
-        r = mk_app(r, args[i]);
+        object * a_raw = args[i].raw();
+        rData = mk_app_data_inline(rData, get_data(args[i]));
+        object * o = lean_alloc_ctor(static_cast<unsigned>(expr_kind::App), 2, 8);
+        lean_inc_ref(a_raw);
+        lean_ctor_set(o, 0, r);
+        lean_ctor_set(o, 1, a_raw);
+        lean_ctor_set_uint64(o, 2 * sizeof(object *), rData);
+        r = o;
     }
-    return r;
+    return expr(r);
 }
 
 expr mk_rev_app(unsigned num_args, expr const * args) {
     lean_assert(num_args >= 2);
-    return mk_rev_app(mk_app(args[num_args-1], args[num_args-2]), num_args-2, args);
+    return mk_rev_app(args[num_args - 1], num_args - 1, args);
 }
 
 expr const & get_app_args(expr const & e, buffer<expr> & args) {

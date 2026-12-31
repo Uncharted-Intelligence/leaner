@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 #ifdef _WIN32
 #include <lean/lean.h>
 #include "runtime/turbo_compat.h"
+#include <stdio.h>
 #include <stdlib.h>
 LEAN_EXPORT lean_obj_res lean_turbo_reset_task_manager(uint32_t cap, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_isolated_fork(uint32_t drain_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -14,6 +15,12 @@ LEAN_EXPORT lean_obj_res lean_turbo_end_with(uint32_t end, lean_obj_arg w) { (vo
 LEAN_EXPORT lean_obj_res lean_turbo_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) { exit((int)code); }
+LEAN_EXPORT lean_obj_res lean_turbo_fast_exit(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  fflush(stdout);
+  fflush(stderr);
+  _Exit((int)code);
+}
 LEAN_EXPORT lean_obj_res lean_turbo_reap_orphans(lean_obj_arg w) { (void)w; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_limits(uint64_t mem_bytes, uint32_t cpu_secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
 LEAN_EXPORT lean_obj_res lean_turbo_set_alarm(uint32_t secs, lean_obj_arg w) { return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("turbo fork modes require POSIX"))); }
@@ -424,6 +431,28 @@ LEAN_EXPORT lean_obj_res lean_turbo_try_wait_any(lean_obj_arg w) {
 LEAN_EXPORT lean_obj_res lean_turbo_exit_now(uint32_t code, lean_obj_arg w) {
   (void)w;
   _exit((int)code);
+  return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
+}
+
+/* Flush stdout and stderr (never `fflush(NULL)`, which deadlocks on `stdin`'s lock
+   when a streaming reader thread is blocked in `getLine`) and exit immediately via
+   `_exit(2)` to avoid ~180 ms of multi-GB Mathlib VMA unmapping and C++ static teardown.
+   Under ASan/LSan, delegate to normal `exit(3)` so sanitizer checks still run. */
+LEAN_EXPORT lean_obj_res lean_turbo_fast_exit(uint32_t code, lean_obj_arg w) {
+  (void)w;
+  fflush(stdout);
+  fflush(stderr);
+#if defined(__SANITIZE_ADDRESS__)
+  exit((int)code);
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+  exit((int)code);
+#else
+  _exit((int)code);
+#endif
+#else
+  _exit((int)code);
+#endif
   return lean_io_result_mk_ok(lean_box(0)); /* unreachable */
 }
 

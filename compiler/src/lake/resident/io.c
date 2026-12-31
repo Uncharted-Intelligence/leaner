@@ -1,9 +1,14 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <lean/lean.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+extern lean_obj_res lean_turbo_fork(lean_obj_arg w);
 
 static int redirect_file(int dst, const char *path, int flags) {
     int fd = open(path, flags, 0600);
@@ -30,4 +35,51 @@ lean_obj_res leanker_restore_stack_env(uint8_t present, b_lean_obj_arg old, lean
     if (result != 0)
         return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("restore stack environment")));
     return lean_io_result_mk_ok(lean_box(0));
+}
+
+static void leanker_drain_timeout(int sig) {
+    (void)sig;
+    static const char msg[] =
+        "[leanker] timed out draining background Lean tasks before entering resident fork loop\n";
+    (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    _exit(124);
+}
+
+/* Drain and join the parent's task manager once after loading the shared snapshot so subsequent
+   forks require zero pthread teardown/recreation in the idle parent loop. */
+lean_obj_res leanker_drain_task_manager(uint32_t drain_secs, lean_obj_arg world) {
+    (void)world;
+    struct sigaction prev;
+    if (drain_secs > 0) {
+        struct sigaction act;
+        memset(&act, 0, sizeof(act));
+        act.sa_handler = leanker_drain_timeout;
+        sigemptyset(&act.sa_mask);
+        if (sigaction(SIGALRM, &act, &prev) != 0)
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(strerror(errno))));
+        alarm(drain_secs);
+    }
+    lean_finalize_task_manager();
+    if (drain_secs > 0) {
+        alarm(0);
+        sigaction(SIGALRM, &prev, NULL);
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+/* Fork from an already-drained single-threaded parent (no task-manager teardown in parent),
+   inheriting `lean_turbo_fork`'s child reset (`lean_turbo_fresh_heap`, etc.) and re-initializing
+   the task manager ONLY in the child (optionally capped to `child_threads` when non-zero). */
+lean_obj_res leanker_fork_idle(uint32_t child_threads, lean_obj_arg world) {
+    lean_obj_res r = lean_turbo_fork(world);
+    if (lean_io_result_is_error(r)) return r;
+    uint32_t pid = lean_unbox_uint32(lean_io_result_get_value(r));
+    if (pid == 0) {
+        if (child_threads > 0) {
+            lean_init_task_manager_using((unsigned)child_threads);
+        } else {
+            lean_init_task_manager();
+        }
+    }
+    return r;
 }

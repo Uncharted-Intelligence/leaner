@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Lake's private source compiler against the matching Leaner toolchain."""
+"""Build Lake's private source compiler and native client against the matching Leaner toolchain."""
 import argparse
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 
@@ -26,8 +27,27 @@ def verify_worker(stage, worker, built_here=False):
         raise ValueError('worker lacks the native Lake source compilation protocol (v3)')
 
 
+def build_client(output, src=None, env=None):
+    """Compile the tiny native C resident client (`client.c`) atomically to `output`."""
+    src = Path(src) if src is not None else Path(__file__).resolve().parent
+    client_c = src / 'client.c'
+    if not client_c.is_file():
+        raise FileNotFoundError(f'missing native resident client source: {client_c}')
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cc = os.getenv('CC') or shutil.which('cc') or shutil.which('clang') or shutil.which('gcc') or 'cc'
+    with tempfile.TemporaryDirectory(prefix='.lake-client-', dir=output.parent) as scratch:
+        candidate = Path(scratch) / 'client'
+        subprocess.run(
+            [cc, '-O2', '-Wall', '-Wextra', '-Werror', '-std=c11', str(client_c), '-o', str(candidate)],
+            check=True, env=env,
+        )
+        candidate.chmod(0o755)
+        candidate.replace(output)
+
+
 def make_overlay(stage, compiler, scratch, native, env):
-    # For a pre-integration SDK, replace the import hook and environment assembly
+    # For a pre-integration SDK, replace the import hook, shell helper and environment assembly
     # modules with this checkout's versions, in both the Lean and native paths.
     overlay = scratch / 'olean'
     for directory in ('', 'Lean', 'Lean/Elab'):
@@ -37,13 +57,13 @@ def make_overlay(stage, compiler, scratch, native, env):
             relative = Path(directory) / entry.name
             if relative in (Path('Lean'), Path('Lean/Elab')):
                 continue
-            if directory == 'Lean' and entry.name.startswith('Environment.'):
+            if directory == 'Lean' and (entry.name.startswith('Environment.') or entry.name.startswith('Shell.')):
                 continue
             if directory == 'Lean/Elab' and entry.name.startswith('Import.'):
                 continue
             (target / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
     env = dict(env, LEAN_PATH=str(overlay))
-    for module in ('Lean/Environment', 'Lean/Elab/Import'):
+    for module in ('Lean/Environment', 'Lean/Elab/Import', 'Lean/Shell'):
         name = Path(module).name
         subprocess.run([*native, f'--root={compiler}', '-o', overlay / f'{module}.olean',
                         '-c', scratch / f'{name}.c', compiler / f'{module}.lean'],
@@ -100,7 +120,7 @@ def build(stage, output, in_tree=False, check_assembly=False, linker_flags=''):
             env = make_overlay(stage, compiler, scratch, native, env)
             subprocess.run([*cc, '-c', scratch / 'Environment.c', '-o', scratch / 'Environment.o'],
                            check=True, env=env)
-            objects = [scratch / 'Import.c', scratch / 'Environment.o']
+            objects = [scratch / 'Import.c', scratch / 'Shell.c', scratch / 'Environment.o']
         subprocess.run([*native, f'--root={src}', '-c', scratch / 'Worker.c', src / 'Worker.lean'],
                        env=env, check=True)
         candidate = scratch / 'worker'
@@ -116,6 +136,8 @@ def build(stage, output, in_tree=False, check_assembly=False, linker_flags=''):
             subprocess.run([*link, '-o', probe, scratch / 'Test.c', *assembly], check=True, env=env)
             subprocess.run([probe], check=True, env=dict(env, LEAN_PATH='', LEAN_NUM_THREADS='1'))
         candidate.replace(output)
+    # Build the native resident C client alongside the worker (contract with CMakeLists.txt & install.py).
+    build_client(output.parent / 'client', src=src, env=env)
 
 
 if __name__ == '__main__':

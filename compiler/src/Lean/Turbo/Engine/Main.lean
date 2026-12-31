@@ -34,6 +34,14 @@ private opaque fdShutdownWrite (fd : UInt32) : IO Unit
 private opaque fdWriteFrame (fd : UInt32) (tag : UInt8) (data : @& ByteArray) : IO Unit
 @[extern "lean_turbo_fd_read_frame"]
 private opaque fdReadFrame (fd : UInt32) : IO (Option (UInt8 × ByteArray))
+@[extern "lean_turbo_fast_exit"]
+private opaque fastExitCore (code : UInt32) : IO Unit
+
+/-- Flush stdio and exit immediately via `_exit(2)` (falling back to normal `exit` in stage0 or
+under ASan/LSan) to skip ~180 ms of multi-GB VMA teardown on clean pool/worker exit. -/
+private def fastExit (code : UInt32) : IO Unit := do
+  if Lean.Internal.isStage0 () then IO.Process.exit code.toUInt8
+  else fastExitCore code
 
 /-!
 # Lean.Turbo.Engine
@@ -995,7 +1003,8 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     unless ok do break
   try fdClose sockFd catch _ => pure ()
   unless cfg.orphansReaped do waitChildren
-  exitNow 0
+  try (← IO.getStderr).flush catch _ => pure ()
+  fastExit 0
 
 /--
 Fork workers `[base, base + count)`, as a tree rather than a chain.
@@ -1294,6 +1303,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- The tactic server is interactive: each request depends on the answer to the
   -- previous one, so it must not read the batch up front like the other modes.
   if cfg.mode == .tactic then
+    let warm := { warm with env := warm.env.forceHotPoolExtensions }
     if cfg.prebuildSearch then prebuildSearchIndexes warm
     -- `--timeout` used not to be armed here at all: the pool arms RLIMIT_CPU and
     -- alarm(2) inside `workerLoop`, and this path returns before any of that, so
@@ -1315,6 +1325,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let totalCheckedRef ← IO.mkRef reqs.size
   -- The clock starts before the prebuild, so the reported time includes it.
   let tStart ← IO.monoMsNow
+  -- Pre-force Tier-2 lazy environment extensions once in parallel before `markPersistent` and
+  -- `fork()` so multi-worker pools and multi-request batches share forced extension states via COW
+  -- without post-fork thunk duplication or per-request `mapLazySlotThunk` chains. Single-request
+  -- `-j1` runs skip this to preserve minimal startup latency.
+  let shouldPrewarmExts :=
+    match cfg.mode with
+    | .pool =>
+      let n := poolLanes cfg streaming reqs.size
+      n ≥ 2 || streaming || reqs.size ≥ 4
+    | .fork => reqs.size ≥ 2
+    | .inline => reqs.size ≥ 4
+    | _ => false
+  let warm :=
+    if shouldPrewarmExts then
+      { warm with env := warm.env.forceHotPoolExtensions }
+    else warm
   if cfg.mode == .pool || cfg.mode == .fork then
     let used := reqs.foldl (fun (e, r) q => let (e', r') := Lean.Turbo.searchIndexesUsed q.cmd; (e || e', r || r'))
       (cfg.prebuildSearch, cfg.prebuildSearch)
@@ -1502,8 +1528,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       childFds := childFds.push cfd
     let tSock1 ← IO.monoMsNow
 
-    -- Drain task manager before forking so children inherit a quiescent runtime.
+    -- Drain task manager and flush stdio before forking so children inherit a quiescent runtime
+    -- and empty stdio buffers (ensuring `fastExit`'s `fflush(NULL)` never duplicates parent lines).
     resetTaskManager 2
+    try (← IO.getStdout).flush catch _ => pure ()
+    try (← IO.getStderr).flush catch _ => pure ()
     let cfg := { cfg with orphansReaped := ← reapOrphans, owner := ← ownerPipe }
     match ← spawnWorkers 0 total with
     | some i =>
@@ -2212,17 +2241,19 @@ def main (args : List String) : IO UInt32 := do
       -- whoever ran first on the host, and the next user cannot write there.
       let scratch ← if own then toString <$> IO.FS.createTempDir else pure cfg0.scratch
       let cfg := { cfg0 with scratch, ownScratch := own }
-      -- Forked workers leave through `exitNow`, so only this process removes it.
+      -- Forked workers leave through `fastExit`/`exitNow`, so only this process removes it.
       try runBatch cfg
       finally
         let tWait ← IO.monoMsNow
         waitChildren
         IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
         if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+      try (← IO.getStdout).flush catch _ => pure ()
+      try (← IO.getStderr).flush catch _ => pure ()
       if ← streamExhaustedRef.get then
         -- Not through `exit`, which waits for the read of the input the reader is in.
-        (← IO.getStdout).flush
         exitNow 1
+      fastExit 0
       return 0
 
 end Lean.Turbo.Engine

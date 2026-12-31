@@ -64,7 +64,14 @@ def discharge?' (thmId : Origin) (x : Expr) (type : Expr) : SimpM Bool := do
 def synthesizeArgs (thmId : Origin) (bis : Array BinderInfo) (xs : Array Expr) : SimpM Bool := do
   let skipAssignedInstances := tactic.skipAssignedInstances.get (← getOptions)
   for x in xs, bi in bis do
-    let type ← inferType x
+    if skipAssignedInstances then
+      if let .mvar mvarId := x then
+        if let some v := (← getMCtx).eAssignment.find? mvarId then
+          if !v.isMVar then
+            continue
+    let type ← match x with
+      | .mvar mvarId => pure (← mvarId.getDecl).type
+      | _ => inferType x
     -- We use the flag `tactic.skipAssignedInstances` for backward compatibility.
     -- See comment below.
     if !skipAssignedInstances && bi.isInstImplicit then
@@ -597,14 +604,14 @@ private def tryFastLemmaWithExtraArgsCore (fl : FastSimpLemma) (declName : Name)
     let mut xs := Array.mkEmpty numBinders
     for h : i in *...numBinders do
       let d := fl.binderTypes[i]
-      let d := if hasLevels then d.instantiateLevelParams fl.levelParams us else d
-      let d := d.instantiateRev xs
+      let d := if hasLevels && d.hasLevelParam then d.instantiateLevelParams fl.levelParams us else d
+      let d := if d.hasLooseBVars then d.instantiateRev xs else d
       let bi := fl.binderInfos[i]!
       let k := if bi.isInstImplicit then MetavarKind.synthetic else MetavarKind.natural
       let mvar ← mkFreshExprMVar d k fl.binderNames[i]!
       xs := xs.push mvar
-    let lhs := if hasLevels then fl.lhs.instantiateLevelParams fl.levelParams us else fl.lhs
-    let lhs := lhs.instantiateRev xs
+    let lhs := if hasLevels && fl.lhs.hasLevelParam then fl.lhs.instantiateLevelParams fl.levelParams us else fl.lhs
+    let lhs := if lhs.hasLooseBVars then lhs.instantiateRev xs else lhs
     trace[Debug.Meta.Tactic.simp] "trying {← ppSimpTheorem thm} to rewrite{indentExpr eTarget}"
     if (← withSimpMetaConfig <| isDefEq lhs eTarget) then
       unless (← synthesizeArgs thm.origin fl.binderInfos xs) do
@@ -614,13 +621,15 @@ private def tryFastLemmaWithExtraArgsCore (fl : FastSimpLemma) (declName : Name)
       else
         let val := if hasLevels then mkConst declName us else thm.proof
         let proof ← instantiateMVars (mkAppN val xs)
-        if (← hasAssignableMVar proof) then
+        if proof.hasMVar && (← hasAssignableMVar proof) then
           trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, has unassigned metavariables after unification"
           return none
         pure <| some proof
-      let rhs := if hasLevels then fl.rhs.instantiateLevelParams fl.levelParams us else fl.rhs
-      let rhs ← instantiateMVars (rhs.instantiateRev xs)
-      if (← instantiateMVars eTarget) == rhs then
+      let rhs := if hasLevels && fl.rhs.hasLevelParam then fl.rhs.instantiateLevelParams fl.levelParams us else fl.rhs
+      let rhs := if rhs.hasLooseBVars then rhs.instantiateRev xs else rhs
+      let rhs ← if rhs.hasMVar then instantiateMVars rhs else pure rhs
+      let eTargetInst ← if eTarget.hasMVar then instantiateMVars eTarget else pure eTarget
+      if ptrEqFast eTargetInst rhs || eTargetInst == rhs then
         trace[Debug.Meta.Tactic.simp] "Not applying {← ppSimpTheorem thm} with rhs\
           {indentExpr rhs}\nto{indentExpr eTarget}\nas the result is structurally equal \
           to the original expression"
@@ -632,7 +641,7 @@ private def tryFastLemmaWithExtraArgsCore (fl : FastSimpLemma) (declName : Name)
       trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}:{indentExpr eTarget}\n==>{indentExpr rhs}"
       let rhs ← if fl.hasBinderNameHint then rhs.resolveBinderNameHint else pure rhs
       recordSimpTheorem thm.origin
-      if (← hasAssignableMVar rhs) then
+      if rhs.hasMVar && (← hasAssignableMVar rhs) then
         trace[Meta.Tactic.simp.rewrite] "{← ppSimpTheorem thm}, resulting expression has unassigned metavariables"
         return none
       let r : Result := { expr := rhs, proof? }

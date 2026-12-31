@@ -196,32 +196,89 @@ lto_links() {
   fi
   local probe status
   probe=$(mktemp -d)
-  printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
-  "${CC:-cc}" -flto=thin -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1 &&
-    "${CC:-cc}" ${ld[@]+"${ld[@]}"} "$probe/probe.o" -o "$probe/probe" >/dev/null 2>&1
+  printf 'int helper(void) { return 0; }\n' > "$probe/helper.c"
+  printf 'int helper(void); int main(void) { return helper(); }\n' > "$probe/main.c"
+  "${CC:-cc}" -flto=thin -c "$probe/helper.c" -o "$probe/helper.o" >/dev/null 2>&1 &&
+    "${AR:-ar}" rcs "$probe/libhelper.a" "$probe/helper.o" >/dev/null 2>&1 &&
+    "${CC:-cc}" -c "$probe/main.c" -o "$probe/main.o" >/dev/null 2>&1 &&
+    "${CC:-cc}" ${ld[@]+"${ld[@]}"} "$probe/main.o" "$probe/libhelper.a" -o "$probe/probe" >/dev/null 2>&1
   status=$?
   rm -rf "$probe"
   return $status
 }
 
-lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin)
-case "${LEANER_LTO:-thin-cxx}" in
-  thin-cxx) ;;
-  thin) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=-flto=thin -DSTAGE1_CMAKE_C_FLAGS=-flto=thin -DSTAGE1_LEANC_OPTS=-flto=thin) ;;
-  off) lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= ) ;;
-  *) die_usage "LEANER_LTO must be unset, 'thin-cxx', 'thin' or 'off'" ;;
+native_cpu_flag() {
+  local probe cand
+  probe=$(mktemp -d)
+  printf 'int main(void) { return 0; }\n' > "$probe/probe.c"
+  local candidates=(-march=native -mcpu=native)
+  if [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+    candidates=(-mcpu=native -march=native)
+  fi
+  for cand in "${candidates[@]}"; do
+    if "${CC:-cc}" "$cand" -c "$probe/probe.c" -o "$probe/probe.o" >/dev/null 2>&1; then
+      rm -rf "$probe"
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  rm -rf "$probe"
+  return 1
+}
+
+lto_mode=${LEANER_LTO:-thin-hot}
+cxx_flags=""
+c_flags=""
+hot_lto_flags=""
+leanc_opts=""
+linker_flags=""
+case "$lto_mode" in
+  thin-hot) cxx_flags="-flto=thin"; c_flags="-flto=thin"; hot_lto_flags="-flto=thin" ;;
+  thin-cxx) cxx_flags="-flto=thin"; c_flags="-flto=thin" ;;
+  thin) cxx_flags="-flto=thin"; c_flags="-flto=thin"; leanc_opts="-flto=thin" ;;
+  off) ;;
+  *) die_usage "LEANER_LTO must be unset, 'thin-hot', 'thin-cxx', 'thin' or 'off'" ;;
 esac
-if [[ ${LEANER_LTO:-thin-cxx} != off ]]; then
+if [[ $lto_mode != off ]]; then
   if ! lto_links; then
     printf '%s\n' "the toolchain cannot link with ThinLTO (it needs lld outside macOS); building the preset as it is" >&2
-    lto_args=(-DSTAGE1_LEAN_EXTRA_CXX_FLAGS= )
+    lto_mode=off
+    cxx_flags=""
+    c_flags=""
+    hot_lto_flags=""
+    leanc_opts=""
   elif [[ $(uname -s) != Darwin ]]; then
-    lto_args+=(-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=-fuse-ld=lld)
+    linker_flags="-fuse-ld=lld"
+  fi
+fi
+if [[ ${LEANER_CPU_NATIVE:-0} == 1 ]]; then
+  if cpu_flag=$(native_cpu_flag); then
+    cxx_flags="${cxx_flags:+$cxx_flags }$cpu_flag"
+    c_flags="${c_flags:+$c_flags }$cpu_flag"
+    hot_lto_flags="${hot_lto_flags:+$hot_lto_flags }$cpu_flag"
+  else
+    printf '%s\n' "warning: LEANER_CPU_NATIVE=1 requested but compiler supports neither -mcpu=native nor -march=native" >&2
   fi
 fi
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
-  lto_args[0]+=" -fprofile-use=$LEANER_PGO_PROFILE"
+  pgo_use="-fprofile-use=$LEANER_PGO_PROFILE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+  cxx_flags="${cxx_flags:+$cxx_flags }$pgo_use"
+  c_flags="${c_flags:+$c_flags }$pgo_use"
+  if [[ $lto_mode == thin ]]; then
+    leanc_opts="${leanc_opts:+$leanc_opts }$pgo_use"
+  elif [[ $lto_mode == thin-hot || -n $hot_lto_flags ]]; then
+    hot_lto_flags="${hot_lto_flags:+$hot_lto_flags }$pgo_use"
+  fi
+fi
+lto_args=(
+  "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$cxx_flags"
+  "-DSTAGE1_CMAKE_C_FLAGS=$c_flags"
+  "-DSTAGE1_LEANER_HOT_LTO_FLAGS=$hot_lto_flags"
+  "-DSTAGE1_LEANC_OPTS=$leanc_opts"
+)
+if [[ -n $linker_flags ]]; then
+  lto_args+=("-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=$linker_flags")
 fi
 
 upstream_platform() {

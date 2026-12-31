@@ -25,7 +25,7 @@ import inspect
 import json
 import os
 import signal
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -140,10 +140,17 @@ class SubprocessJsonlTransport:
         if process.stdin is None or process.stdout is None:
             raise ConnectionError("tactic process has no JSONL pipes")
 
-        wire = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n"
+        wire = (
+            json.dumps(
+                payload if type(payload) is dict else dict(payload),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            + b"\n"
+        )
 
         async def transact() -> Mapping[str, Any]:
-            process.stdin.write(wire.encode("utf-8"))
+            process.stdin.write(wire)
             await process.stdin.drain()
             try:
                 line = await process.stdout.readline()
@@ -294,6 +301,7 @@ class AsyncTacticServer:
         self._seq = 0
         self._started = False
         self._closed = False
+        self._supports_drop_many = True
         self._lock = asyncio.Lock()
 
     async def __aenter__(self) -> AsyncTacticServer:
@@ -417,6 +425,48 @@ class AsyncTacticServer:
     async def drop(self, state: ProofState) -> None:
         await self._call({"op": "drop", "state": state.state_id}, state=state)
 
+    async def drop_all(self, states: Iterable[ProofState]) -> None:
+        """Release many states in one `drop_many` round trip, falling back to `drop`."""
+        state_list = list(states)
+        if not state_list or self._closed or not self._started:
+            return
+        epoch = self._epoch
+        sids = list(
+            dict.fromkeys(
+                s.state_id
+                for s in state_list
+                if s.server_id == self.server_id and s.epoch == epoch
+            )
+        )
+        if not sids:
+            return
+        if self._supports_drop_many:
+            try:
+                await self._call(
+                    {"op": "drop_many", "states": sids}, expected_epoch=epoch
+                )
+                return
+            except LeanerRequestError as exc:
+                if "unknown op" in exc.error:
+                    self._supports_drop_many = False
+                else:
+                    return
+            except (LeanerStateAffinityError, LeanerProtocolError, LeanerTimeout, LeanerError):
+                return
+        for state in state_list:
+            if state.server_id != self.server_id or state.epoch != epoch:
+                continue
+            try:
+                await self.drop(state)
+            except (
+                LeanerStateAffinityError,
+                LeanerRequestError,
+                LeanerProtocolError,
+                LeanerTimeout,
+                LeanerError,
+            ):
+                pass
+
     async def stats(self) -> ServerStats:
         response, _ = await self._call({"op": "stats"})
         allocated, live = response.get("allocated"), response.get("live")
@@ -436,7 +486,11 @@ class AsyncTacticServer:
             )
 
     async def _call(
-        self, payload: dict[str, Any], *, state: ProofState | None = None
+        self,
+        payload: dict[str, Any],
+        *,
+        state: ProofState | None = None,
+        expected_epoch: int | None = None,
     ) -> tuple[Mapping[str, Any], int]:
         async with self._lock:
             if self._closed:
@@ -445,6 +499,10 @@ class AsyncTacticServer:
                 # Under the lock: a concurrent timeout must not restart the
                 # process between the affinity check and the write.
                 self._check_affinity(state)
+            if expected_epoch is not None and self._epoch != expected_epoch:
+                raise LeanerStateAffinityError(
+                    f"state is from epoch {expected_epoch}; this server is on epoch {self._epoch}"
+                )
             self._seq += 1
             request_id = f"lt-{self.server_id}-{self._seq}"
             request = {"id": request_id, **payload}
@@ -573,6 +631,7 @@ class AsyncTacticServer:
             self._epoch += 1
             self._transport = self._transport_factory(self.server_id)
             self._started = False
+            self._supports_drop_many = True
         await self._ensure_started_unlocked()
 
     @staticmethod
@@ -715,12 +774,8 @@ class AsyncSearch:
             return
         self._open = False
         states, self._states = self._states, []
-        for state in states:
-            try:
-                await self._server.drop(state)
-            except (LeanerStateAffinityError, LeanerRequestError,
-                    LeanerProtocolError, LeanerTimeout):
-                pass
+        if states:
+            await self._server.drop_all(states)
 
     async def __aenter__(self) -> AsyncSearch:
         return self
@@ -769,6 +824,8 @@ class AsyncTacticServerPool:
         isolate_tactics: bool = False,
         tactic_lanes: int = 1,
         native_tactics: str | Path | None = None,
+        snapshot: str | Path | None = None,
+        snapshot_in_memory: bool = False,
         prebuild_search: bool = False,
         strict: bool = False,
         request_timeout_s: float = 120.0,
@@ -794,23 +851,20 @@ class AsyncTacticServerPool:
             env = LeanerEnv.locate(
                 binary, project=project, launcher=launcher, use_lake_env=use_lake_env
             )
-            args = [
-                "--mode", "tactic",
-                "--heartbeats", str(heartbeats),
-                "--timeout", str(timeout_s),
-            ]
-            if imports:
-                args += ["--imports", imports]
-            if isolate_tactics:
-                args.append("--isolate-tactics")
-            if tactic_lanes != 1:
-                args += ["--tactic-lanes", str(tactic_lanes)]
-            if native_tactics is not None:
-                args += ["--native-tactics", str(native_tactics)]
-            if prebuild_search:
-                args.append("--prebuild-search")
-            args += strict_args(strict)
-            command = env.command(*args)
+            args = tactic_server_command(
+                str(env.binary),
+                heartbeats=heartbeats,
+                imports=imports,
+                timeout_s=timeout_s,
+                isolate_tactics=isolate_tactics,
+                tactic_lanes=tactic_lanes,
+                native_tactics=native_tactics,
+                snapshot=snapshot,
+                snapshot_in_memory=snapshot_in_memory,
+                prebuild_search=prebuild_search,
+                strict=strict,
+            )
+            command = env.command(*args[1:])
             child_env = env.environ()
             cwd = env.cwd
             base = Path(stderr_base) if stderr_base is not None else None
@@ -911,9 +965,9 @@ class AsyncTacticServerPool:
                 else:
                     s._open = False
             finally:
-                self._counts[i] -= 1
                 async with self._search_room:
-                    self._search_room.notify_all()
+                    self._counts[i] -= 1
+                    self._search_room.notify(1)
 
     async def close(self) -> None:
         async with self._lifecycle_lock:

@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +30,50 @@ _VERSIONS_DIR_REL = Path("build") / "versions"
 _VERSION_RE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([A-Za-z0-9._-]+))?\Z")
 _LEAN_VERSION_OUT_RE = re.compile(r"Lean \(version ([^,\s)]+)")
 _MIN_VERSION_KEY = (4, 33, 0, 1, ())
+_LAKE_ENV_VARS = (
+    "LAKE_HOME",
+    "LEAN_SYSROOT",
+    "ELAN_TOOLCHAIN",
+    "LAKE",
+    "LEAN_TOOLCHAIN",
+    "LEANER_LEAN",
+    "PATH",
+)
+
+_CACHE_LOCK = threading.Lock()
+_VERSION_RAW_CACHE: dict[tuple[str, tuple[int, ...]], str | None] = {}
+_LEAN_PATH_CACHE: dict[
+    tuple[str, str, tuple[tuple[str, str | None], ...]],
+    tuple[tuple[tuple[int, ...] | None, ...], str],
+] = {}
+
+
+def _stat_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _project_env_stamp(lake_path: str, project: Path) -> tuple[tuple[int, ...] | None, ...]:
+    lake_file = Path(lake_path)
+    return (
+        _stat_stamp(lake_file) if lake_file.is_absolute() or os.sep in lake_path else None,
+        _stat_stamp(project / "lakefile.toml"),
+        _stat_stamp(project / "lakefile.lean"),
+        _stat_stamp(project / "lake-manifest.json"),
+        _stat_stamp(project / "lean-toolchain"),
+        _stat_stamp(project / ".lake" / "package-overrides.json"),
+        _stat_stamp(project / ".lake" / "lakefile.olean"),
+    )
+
+
+def clear_caches() -> None:
+    """Clear process-level binary-version and `LEAN_PATH` resolution caches."""
+    with _CACHE_LOCK:
+        _VERSION_RAW_CACHE.clear()
+        _LEAN_PATH_CACHE.clear()
 
 
 def leaner_home() -> Path:
@@ -140,7 +185,13 @@ def _checkout_roots(start: Path, *, include_cwd: bool = True) -> list[Path]:
     return roots
 
 
-def _binary_version(binary: Path) -> str | None:
+def _probe_binary_version_raw(binary: Path) -> str | None:
+    stamp = _stat_stamp(binary)
+    key = (str(binary), stamp) if stamp is not None else None
+    if key is not None:
+        with _CACHE_LOCK:
+            if key in _VERSION_RAW_CACHE:
+                return _VERSION_RAW_CACHE[key]
     try:
         out = subprocess.run(
             [str(binary), "--version"],
@@ -150,13 +201,23 @@ def _binary_version(binary: Path) -> str | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if out.returncode != 0:
-        return None
-    match = _LEAN_VERSION_OUT_RE.search(out.stdout)
-    if not match:
+    raw: str | None = None
+    if out.returncode == 0:
+        match = _LEAN_VERSION_OUT_RE.search(out.stdout)
+        if match:
+            raw = match.group(1)
+    if key is not None:
+        with _CACHE_LOCK:
+            _VERSION_RAW_CACHE[key] = raw
+    return raw
+
+
+def _binary_version(binary: Path) -> str | None:
+    raw = _probe_binary_version_raw(binary)
+    if raw is None:
         return None
     try:
-        return normalize_toolchain(match.group(1))
+        return normalize_toolchain(raw)
     except LeanerNotFound:
         return None
 
@@ -271,22 +332,12 @@ def _toolchain_dir_supported(toolchain_dir: Path, lean: Path) -> bool:
                 _parse_toolchain(raw_mv, source=str(manifest))
             except LeanerNotFound:
                 return False
-    try:
-        out = subprocess.run(
-            [str(lean), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return True
-    if out.returncode == 0:
-        match = _LEAN_VERSION_OUT_RE.search(out.stdout)
-        if match:
-            try:
-                _parse_toolchain(match.group(1), source=str(lean))
-            except LeanerNotFound:
-                return False
+    raw_ver = _probe_binary_version_raw(lean)
+    if raw_ver is not None:
+        try:
+            _parse_toolchain(raw_ver, source=str(lean))
+        except LeanerNotFound:
+            return False
     return True
 
 
@@ -384,6 +435,9 @@ class LeanerEnv:
     use_lake_env: bool = True
     _lean_path: str | None = field(default=None, repr=False)
     _resolved: bool = field(default=False, repr=False)
+    _resolve_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @classmethod
     def locate(
@@ -412,29 +466,47 @@ class LeanerEnv:
     def resolve(self) -> None:
         """Work out `LEAN_PATH` once, so no later spawn has to pay for `lake`.
 
-        Cheap to call repeatedly; does nothing after the first success. If
-        `lake` cannot be reached the environment is left alone and commands fall
-        back to `lake env`, which is slower but no less correct.
+        Cheap to call repeatedly; does nothing after the first success. Results
+        are cached process-wide keyed by toolchain/project and validated against
+        the lakefile, manifest, and toolchain mtimes. If `lake` cannot be reached
+        the environment is left alone and commands fall back to `lake env`, which
+        is slower but no less correct.
         """
         if self._resolved:
             return
-        self._resolved = True
-        if not self.use_lake_env:
-            return
-        if os.environ.get("LEAN_PATH"):
-            self._lean_path = os.environ["LEAN_PATH"]
-            return
-        if self.project is None:
-            return
-        try:
-            out = subprocess.run(
-                [lake_for(self.binary), "env", "printenv", "LEAN_PATH"],
-                cwd=self.project, capture_output=True, text=True, timeout=180,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return
-        if out.returncode == 0 and out.stdout.strip():
-            self._lean_path = out.stdout.strip()
+        with self._resolve_lock:
+            if self._resolved:
+                return
+            self._resolved = True
+            if not self.use_lake_env:
+                return
+            if os.environ.get("LEAN_PATH"):
+                self._lean_path = os.environ["LEAN_PATH"]
+                return
+            if self.project is None:
+                return
+            lake_cmd = lake_for(self.binary)
+            resolved_lake = shutil.which(lake_cmd) or lake_cmd
+            env_sig = tuple((k, os.environ.get(k)) for k in _LAKE_ENV_VARS)
+            cache_key = (resolved_lake, str(self.project), env_sig)
+            stamp = _project_env_stamp(resolved_lake, self.project)
+            with _CACHE_LOCK:
+                cached = _LEAN_PATH_CACHE.get(cache_key)
+                if cached is not None and cached[0] == stamp:
+                    self._lean_path = cached[1]
+                    return
+            try:
+                out = subprocess.run(
+                    [lake_cmd, "env", "printenv", "LEAN_PATH"],
+                    cwd=self.project, capture_output=True, text=True, timeout=180,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return
+            if out.returncode == 0 and out.stdout.strip():
+                lean_path = out.stdout.strip()
+                self._lean_path = lean_path
+                with _CACHE_LOCK:
+                    _LEAN_PATH_CACHE[cache_key] = (stamp, lean_path)
 
     @property
     def lean_path(self) -> str | None:

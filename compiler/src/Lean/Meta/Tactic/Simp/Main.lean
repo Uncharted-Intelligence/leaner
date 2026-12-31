@@ -821,7 +821,7 @@ where
     simpLoopNoCache cfg e'
   visitPreContinue (r : Result) : SimpM Result := do
     let eNew ← reduceStep r.expr
-    if eNew != r.expr then
+    if !ptrEqFast eNew r.expr && eNew != r.expr then
       trace[Debug.Meta.Tactic.simp] "reduceStep (pre) {e} => {eNew}"
       let r := { r with expr := eNew }
       cacheResult e cfg (← r.mkEqTrans (← visitCached r.expr))
@@ -837,7 +837,7 @@ where
     | .visit r' | .continue (some r') => visitPostContinue (← r.mkEqTrans r')
   visitPostContinue (r : Result) : SimpM Result := do
     let mut r := r
-    unless cfg.singlePass || e == r.expr do
+    unless cfg.singlePass || ptrEqFast e r.expr || e == r.expr do
       r ← r.mkEqTrans (← visitCached r.expr)
     cacheResult e cfg r
 
@@ -1015,9 +1015,10 @@ private def rememberedSimp? (e : Expr) (ctx : Simp.Context) (extra : UInt64) : M
 simproc to run (`simp only` passes an empty set) and no discharger, which could read anything. The options are
 read first: the bootstrap compiler interprets `simp`, and has none of the memo's natives. -/
 private def simpMemoApplies (e : Expr) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge) : MetaM Bool := do
+  if discharge?.isSome || e.hasMVar then return false
   unless ← inSharedScope (← getOptions) do return false
   unless simprocs.all (fun s => s.pre.root.isEmpty && s.post.root.isEmpty) do return false
-  return discharge?.isNone && !e.hasMVar && (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
+  return (← read).keepsDefEqFailures && !(← isDiagnosticsEnabled)
 
 /-- `simpCore` starting from no used lemmas, finding or keeping its outcome. -/
 private def simpRemembering (e : Expr) (ctx : Simp.Context) (simprocs : SimprocsArray) (discharge? : Option Simp.Discharge)

@@ -348,12 +348,31 @@ private def sameEnv (_a _b : @& Environment) : Bool := false
 /-- Positive-only direct-mapped cache of constants that are guaranteed rigid at `.reducible`
 transparency (cannot reduce under `whnfCore`/`unfoldDefinition?` and cannot trigger
 `isDefEqStuck` in `getKeyArgs`). Holding `env` keeps its address valid. -/
-private builtin_initialize rigidConstCacheRef : IO.Ref (Option (Environment × Array Name)) ← IO.mkRef none
+private unsafe def sameObjDTUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
 
-private def rigidConstCacheSize : Nat := 512
+@[implemented_by sameObjDTUnsafe]
+private def sameObjDT {α : Type} (_a _b : @& α) : Bool := false
+
+/-- Persistent 4096-slot direct-mapped cache for imported constant rigidity at `.reducible`
+transparency (caching both `1 = rigid` and `2 = non-rigid`). Keyed by owned `(env.header,
+env.isExporting, reducibilityExtraExt.getState env, auxRecExt.getState env)` so it survives
+local `addDecl`s and cross-request boundaries while invalidating on any reducibility or
+aux-recursor attribute change. -/
+private structure RigidConstCache where
+  header?     : Option EnvironmentHeader := none
+  isExporting : Bool := false
+  redState    : SMap Name ReducibilityStatus := {}
+  auxRecState : NameSet := {}
+  table       : Array (Name × UInt8) := #[]
+
+private instance : Inhabited RigidConstCache := ⟨{}⟩
+
+private builtin_initialize rigidConstCacheRef : IO.Ref RigidConstCache ← IO.mkRef {}
+
+private def rigidConstCacheSize : Nat := 4096
 
 /-- Returns `true` if `c` is provably rigid under `reduceDT` at `.reducible` transparency
-with default unfolding predicate and no diagnostics. Never caches negative/missing entries. -/
+with default unfolding predicate and no diagnostics. -/
 def isRigidConstAtReducible (c : Name) : MetaM Bool := do
   if c.isAnonymous then return false
   let ctx ← read
@@ -363,10 +382,22 @@ def isRigidConstAtReducible (c : Name) : MetaM Bool := do
     return false
   if (← isDiagnosticsEnabled) then return false
   let env ← getEnv
-  let idx := (hash c).toNat &&& (rigidConstCacheSize - 1)
-  if let some (cachedEnv, table) ← rigidConstCacheRef.get then
-    if sameEnv cachedEnv env && table[idx]! == c then
-      return true
+  let envHeader := env.header
+  let envExp := env.isExporting
+  let redState := reducibilityExtraExt.getState env
+  let auxState := auxRecExt.getState env
+  let idx := ((hash c) &&& (UInt64.ofNat (rigidConstCacheSize - 1))).toNat
+  let cache ← rigidConstCacheRef.get
+  let sameHeader := match cache.header? with
+    | some h =>
+      sameObjDT h envHeader && cache.isExporting == envExp &&
+      sameObjDT cache.redState redState && sameObjDT cache.auxRecState auxState &&
+      cache.table.size == rigidConstCacheSize
+    | none => false
+  if sameHeader then
+    let entry := cache.table[idx]!
+    if entry.2 != 0 && entry.1 == c then
+      return entry.2 == 1
   let rigid := match env.find? c with
     | some (.inductInfo _) | some (.ctorInfo _) | some (.thmInfo _)
     | some (.opaqueInfo _) | some (.axiomInfo _) =>
@@ -375,16 +406,18 @@ def isRigidConstAtReducible (c : Name) : MetaM Bool := do
       !isMatcherCore env c && !isAuxRecursor env c &&
         getReducibilityStatusCore env c != .reducible
     | _ => false
-  if rigid then
-    rigidConstCacheRef.modify fun cached =>
-      match cached with
-      | some (cachedEnv, table) =>
-        if sameEnv cachedEnv env then
-          some (cachedEnv, table.set! idx c)
-        else
-          some (env, (Array.replicate rigidConstCacheSize Name.anonymous).set! idx c)
-      | none =>
-        some (env, (Array.replicate rigidConstCacheSize Name.anonymous).set! idx c)
+  if env.isImportedConst c then
+    let tag : UInt8 := if rigid then 1 else 2
+    rigidConstCacheRef.modify fun cur =>
+      let same := match cur.header? with
+        | some h =>
+          sameObjDT h envHeader && cur.isExporting == envExp &&
+          sameObjDT cur.redState redState && sameObjDT cur.auxRecState auxState &&
+          cur.table.size == rigidConstCacheSize
+        | none => false
+      let table := if same then cur.table else Array.replicate rigidConstCacheSize (Name.anonymous, (0 : UInt8))
+      { header? := some envHeader, isExporting := envExp, redState, auxRecState := auxState,
+        table := table.set! idx (c, tag) }
   return rigid
 
 private def isNonUnfoldingFVar (fvarId : FVarId) : MetaM Bool := do
@@ -552,7 +585,9 @@ private partial def getMatchLoop (canSkipStar : Bool) (todo : Array Expr) (c : T
   match c with
   | .node vs cs =>
     if todo.isEmpty then
-      return result ++ vs
+      if h : vs.size = 1 then return result.push (vs[0]'(by rw [h]; exact Nat.zero_lt_one))
+      else if vs.isEmpty then return result
+      else return result ++ vs
     else if cs.isEmpty then
       return result
     else
@@ -716,6 +751,22 @@ private def lctxHasLetWithExprMVar (lctx : LocalContext) : Bool :=
       | .ldecl (value := v) (nondep := false) .. => v.hasExprMVar
       | _ => false
 
+/-- Pure non-monadic subtree collection used by `getUnify` when `todo` is empty (trailing wildcards
+and `outParam`s), eliminating `MetaM` state threading and `foldlM` closure allocations per Trie node. -/
+private partial def collectSkipPure (skip : Nat) (c : Trie α) (result : Array α) : Array α :=
+  match skip, c with
+  | 0, .node vs _ =>
+    if h : vs.size = 1 then result.push (vs[0]'(by rw [h]; exact Nat.zero_lt_one))
+    else if vs.isEmpty then result
+    else result ++ vs
+  | skip + 1, .node _ cs =>
+    if cs.isEmpty then result
+    else Id.run do
+      let mut result := result
+      for (k, child) in cs do
+        result := collectSkipPure (skip + k.arity) child result
+      return result
+
 partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
   withReducible do
     let isStuckEx := (← getConfig).isDefEqStuckEx
@@ -724,7 +775,7 @@ partial def getUnify (d : DiscrTree α) (e : Expr) : MetaM (Array α) :=
     let (k, e') ← getUnifyKeyExpr e (root := true)
     match k with
     | .star => d.root.foldlM (init := #[]) fun result k c =>
-        process false false k.arity #[] c result
+        return collectSkipPure k.arity c result
     | _ =>
       let result := getStarResult d
       match d.root.find? k with
@@ -739,13 +790,20 @@ where
   process (alwaysSkipStar skipNoMVarStar : Bool) (skip : Nat) (todo : Array Expr) (c : Trie α) (result : Array α) : MetaM (Array α) := do
     match skip, c with
     | skip+1, .node _  cs =>
-      if cs.isEmpty then
+      if todo.isEmpty then
+        return collectSkipPure (skip + 1) (.node #[] cs) result
+      else if cs.isEmpty then
         return result
       else
-        cs.foldlM (init := result) fun result ⟨k, c⟩ => process alwaysSkipStar skipNoMVarStar (skip + k.arity) todo c result
+        let mut result := result
+        for (k, child) in cs do
+          result ← process alwaysSkipStar skipNoMVarStar (skip + k.arity) todo child result
+        return result
     | 0, .node vs cs => do
       if todo.isEmpty then
-        return result ++ vs
+        if h : vs.size = 1 then return result.push (vs[0]'(by rw [h]; exact Nat.zero_lt_one))
+        else if vs.isEmpty then return result
+        else return result ++ vs
       else if cs.isEmpty then
         return result
       else
@@ -757,7 +815,17 @@ where
           let todo  := todo.pop
           let (k, e') ← getUnifyKeyExpr e (root := false)
           match k with
-          | .star  => cs.foldlM (init := result) fun result ⟨k, c⟩ => process alwaysSkipStar skipNoMVarStar k.arity todo c result
+          | .star  =>
+            if todo.isEmpty then
+              let mut result := result
+              for (ck, child) in cs do
+                result := collectSkipPure ck.arity child result
+              return result
+            else
+              let mut result := result
+              for (ck, child) in cs do
+                result ← process alwaysSkipStar skipNoMVarStar ck.arity todo child result
+              return result
           | _      =>
             match findKey cs k with
             | none =>

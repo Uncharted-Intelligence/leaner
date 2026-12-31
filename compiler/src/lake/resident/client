@@ -14,14 +14,36 @@ def fresh(lean, args):
 
 
 def main():
-    flag, endpoint, lean, trace, config, *original = sys.argv[1:]
+    flag, endpoint, lean, trace, config, *rest = sys.argv[1:]
     if flag != "--socket":
         raise ValueError("expected --socket from Lake")
+    group = None
+    prefix_override = None
+    delta_json = None
+    idx = 0
+    while idx < len(rest):
+        if rest[idx] == "--resident-group" and idx + 1 < len(rest):
+            group = rest[idx + 1]
+            idx += 2
+        elif rest[idx] == "--resident-prefix":
+            prefix_override = True
+            idx += 1
+        elif rest[idx] == "--resident-exact":
+            prefix_override = False
+            idx += 1
+        elif rest[idx] == "--resident-delta" and idx + 1 < len(rest):
+            delta_json = rest[idx + 1]
+            idx += 2
+        else:
+            break
+    original = rest[idx:]
     stack = None
     invocation = original
     if invocation and invocation[0].startswith("--tstack="):
         stack = invocation[0].split("=", 1)[1]
         invocation = invocation[1:]
+    if not invocation:
+        fresh(lean, original)
     source, *args = invocation
     if not args or args[-1] != "--json" or len(args) % 2 != 1:
         fresh(lean, original)
@@ -34,6 +56,11 @@ def main():
         job[field] = value
     if "setup" not in job:
         fresh(lean, original)
+    if delta_json:
+        try:
+            job["deltaSetup"] = json.loads(delta_json)
+        except ValueError:
+            pass
 
     with socket.socket(socket.AF_UNIX) as stream:
         try:
@@ -45,7 +72,11 @@ def main():
                 job[name] = str(Path(output) / name)
             request = {"job": job, "lean": lean, "trace": trace, "config": config,
                        "stack": stack, "cwd": os.getcwd(), "env": dict(os.environ)}
-            stream.sendall(json.dumps(request).encode() + b"\n")
+            if group is not None:
+                request["group"] = group
+            if prefix_override is not None:
+                request["prefix"] = prefix_override
+            stream.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
             with stream.makefile("rb") as reply:
                 response = json.loads(reply.readline())
             if response.get("fallback") is True:

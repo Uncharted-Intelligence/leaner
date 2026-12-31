@@ -323,15 +323,69 @@ private def instantiateInstanceUniverses (inst : Instance) : MetaM Instance := d
     return { inst with val := inst.val.updateConst! (← inst.val.constLevels!.mapM fun _ => mkFreshLevelMVar) }
   | _ => return inst
 
+private unsafe def sameSynthObjUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameSynthObjUnsafe]
+private def sameSynthObj {α : Type} (_a _b : @& α) : Bool := false
+
+private def isSortedByPriority (instances : Array InstanceEntry) : Bool := Id.run do
+  let sz := instances.size
+  if sz <= 1 then return true
+  let mut prev := instances[0]!.priority
+  let mut i := 1
+  while h : i < sz do
+    let p := instances[i].priority
+    if p < prev then return false
+    prev := p
+    i := i + 1
+  return true
+
+private def sortSmallInstances (instances : Array InstanceEntry) : Array InstanceEntry :=
+  if instances.size <= 1 || isSortedByPriority instances then
+    instances
+  else if instances.size == 2 then
+    instances.swapIfInBounds 0 1
+  else if instances.size < 32 then
+    instances.insertionSort fun a b => a.priority < b.priority
+  else
+    instances.mergeSort fun a b => a.priority ≤ b.priority
+
 private def sortInstances (instances : Array InstanceEntry) : Array InstanceEntry := Id.run do
-  if instances.size < 32 then
+  let sz := instances.size
+  if sz <= 1 || isSortedByPriority instances then
+    return instances
+  if sz == 2 then
+    return instances.swapIfInBounds 0 1
+  if sz < 16 then
     return instances.insertionSort fun a b => a.priority < b.priority
-  -- Equal priorities must retain the trie traversal order. Keep the common
-  -- already-sorted case linear; large mixed-priority sets use a stable merge.
-  for i in [1:instances.size] do
-    if instances[i]!.priority < instances[i - 1]!.priority then
-      return instances.mergeSort fun a b => a.priority ≤ b.priority
-  return instances
+  -- Partition around default priority (1000): the vast majority of Mathlib instances share
+  -- default priority and retain exact trie traversal order in O(n) without merge sorting.
+  let defaultPrio : Nat := 1000
+  let mut low : Array InstanceEntry := #[]
+  let mut mid : Array InstanceEntry := Array.mkEmpty sz
+  let mut high : Array InstanceEntry := #[]
+  for h : i in *...sz do
+    let e := instances[i]
+    if e.priority == defaultPrio then
+      mid := mid.push e
+    else if e.priority < defaultPrio then
+      low := low.push e
+    else
+      high := high.push e
+  low := sortSmallInstances low
+  high := sortSmallInstances high
+  if low.isEmpty then
+    if high.isEmpty then return mid
+    return mid ++ high
+  if mid.isEmpty then
+    if high.isEmpty then return low
+    return low ++ high
+  let mut out := Array.mkEmpty sz
+  out := out ++ low
+  out := out ++ mid
+  if !high.isEmpty then
+    out := out ++ high
+  return out
 
 /-- The class of `type` and the global and local instances that may unify with it. -/
 private def getInstancesWithClass (type : Expr) (instantiateUniverses : Bool) : MetaM (Name × Array Instance) := do
@@ -608,6 +662,70 @@ structure SubgoalsResult where
   instVal      : Expr
   instTypeBody : Expr
 
+/-- Pre-split global instance declaration type (`∀ ..., body`) cached per `(env.header, env.isExporting)`
+so `getSubgoals` skips `getConstVal` + whole-type `instantiateTypeLevelParams` over the `forallE` spine. -/
+private structure PreparedInstance where
+  levelParams   : List Name
+  binderTypes   : Array Expr
+  body          : Expr
+  bodyHeadConst : Name
+
+private def prepareInstance (cval : ConstantVal) : PreparedInstance :=
+  go cval.type #[]
+where
+  go (t : Expr) (types : Array Expr) : PreparedInstance :=
+    match t with
+    | .forallE _ d b _ => go b (types.push d)
+    | _ => {
+      levelParams := cval.levelParams
+      binderTypes := types
+      body := t
+      bodyHeadConst := t.getAppFn.constName?.getD .anonymous
+    }
+
+private structure PreparedInstCache where
+  header?     : Option EnvironmentHeader := none
+  isExporting : Bool := false
+  imported    : Std.HashMap Name PreparedInstance := {}
+  localEnv?   : Option Environment := none
+  localMap    : Std.HashMap Name PreparedInstance := {}
+
+private instance : Inhabited PreparedInstCache := ⟨{}⟩
+
+private builtin_initialize preparedInstCacheRef : IO.Ref PreparedInstCache ← IO.mkRef {}
+
+private def getPreparedInstance? (env : Environment) (declName : Name) :
+    BaseIO (Option PreparedInstance) := do
+  let cache ← preparedInstCacheRef.get
+  let envHeader := env.header
+  let envExp := env.isExporting
+  let sameHeader := match cache.header? with
+    | some h => sameSynthObj h envHeader && cache.isExporting == envExp
+    | none => false
+  if sameHeader then
+    if let some pi := cache.imported[declName]? then
+      return some pi
+  if let some lenv := cache.localEnv? then
+    if sameSynthObj lenv env then
+      if let some pi := cache.localMap[declName]? then
+        return some pi
+  let some cval := env.findConstVal? declName | return none
+  let pi := prepareInstance cval
+  if env.isImportedConst declName then
+    preparedInstCacheRef.modify fun c =>
+      let same := match c.header? with
+        | some h => sameSynthObj h envHeader && c.isExporting == envExp
+        | none => false
+      let imp := if same && c.imported.size < 16384 then c.imported else {}
+      { c with header? := some envHeader, isExporting := envExp, imported := imp.insert declName pi }
+  else
+    preparedInstCacheRef.modify fun c =>
+      let lmap := match c.localEnv? with
+        | some lenv => if sameSynthObj lenv env && c.localMap.size < 2048 then c.localMap else {}
+        | none => {}
+      { c with localEnv? := some env, localMap := lmap.insert declName pi }
+  return some pi
+
 /--
   `getSubgoals lctx localInsts xs inst` creates the subgoals for the instance `inst`.
   The subgoals are in the context of the free variables `xs`, and
@@ -625,6 +743,32 @@ structure SubgoalsResult where
     - `B (?m_1 xs) ... (?m_n xs)` -/
 def getSubgoals (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array Expr) (inst : Instance) : MetaM SubgoalsResult := do
   let mut instVal := inst.val
+  let env ← getEnv
+  let hasXs := !xs.isEmpty
+  if let .const c us := instVal then
+    if let some pi ← getPreparedInstance? env c then
+      if pi.levelParams.length == us.length && !pi.bodyHeadConst.isAnonymous && isClass env pi.bodyHeadConst then
+        let hasLevels := !us.isEmpty
+        let numBinders := pi.binderTypes.size
+        let mut mvars := Array.mkEmpty numBinders
+        let mut subst := Array.mkEmpty numBinders
+        for h : i in *...numBinders do
+          let d := pi.binderTypes[i]
+          let d := if hasLevels && d.hasLevelParam then d.instantiateLevelParams pi.levelParams us else d
+          let d := if d.hasLooseBVars then d.instantiateRev subst else d
+          let mvarType ← if hasXs then mkForallFVars xs d else pure d
+          let mvar ← mkFreshExprMVarAt lctx localInsts mvarType
+          let arg := if hasXs then mkAppN mvar xs else mvar
+          subst := subst.push arg
+          instVal := mkApp instVal arg
+          mvars := mvars.push mvar
+        let body := if hasLevels && pi.body.hasLevelParam then pi.body.instantiateLevelParams pi.levelParams us else pi.body
+        let instTypeBody := if body.hasLooseBVars then body.instantiateRev subst else body
+        return {
+          instVal
+          instTypeBody
+          subgoals := inst.synthOrder.map (mvars[·]!) |>.toList
+        }
   let mut instType ← match instVal with
     | .const c us =>
       let cinfo ← getConstVal c
@@ -634,8 +778,6 @@ def getSubgoals (lctx : LocalContext) (localInsts : LocalInstances) (xs : Array 
         inferType instVal
     | .fvar fvarId => fvarId.getType
     | _ => inferType instVal
-  let env ← getEnv
-  let hasXs := !xs.isEmpty
   let mut mvars := #[]
   let mut subst := #[]
   repeat do
@@ -672,7 +814,7 @@ private def tryResolveBody (mvar : Expr) (lctx : LocalContext) (localInsts : Loc
       return m!"{← instantiateMVars mvarTypeBody} ≟ {← instantiateMVars instTypeBody}") do
   if (← isDefEq mvarTypeBody instTypeBody) then
     let instVal ← if xs.isEmpty then pure instVal else mkLambdaFVars xs instVal (etaReduce := true)
-    if !(← instantiateMVars mvarTypeBody).hasExprMVar then
+    if !mvarTypeBody.hasExprMVar || !(← instantiateMVars mvarTypeBody).hasExprMVar then
       -- Remark: `mvar` is not assigned here: `tryResolve` runs on the generator node's
       -- metavariable context snapshot, in which `mvar` is fresh.
       mvar.mvarId!.assign instVal
@@ -1597,34 +1739,134 @@ output-parameter wildcard (`preprocess`), which behave unlike context universe p
 private def isTableKeyName (n : Name) : Bool :=
   n.getPrefix == `_tc || n == `__wild__
 
-/-- The universe parameters of `type` and `decls`, in order of first occurrence. -/
-private def levelParamsOf (type : Expr) (decls : Array SharedDecl) : List Name :=
-  let s := decls.foldl (init := collectLevelParams {} type) fun s d =>
-    let s := collectLevelParams s d.type
-    match d.value? with
-    | some v => collectLevelParams s v
-    | none => s
-  let add (acc : Array Name) (p : Name) := if isTableKeyName p || acc.contains p then acc else acc.push p
-  (s.params.foldl add #[]).toList
-
 private def canonLevelName (i : Nat) : Name := Name.mkNum `_lp i
 
-private def hasAnyLevelParam (type : Expr) (decls : Array SharedDecl) : Bool :=
-  type.hasLevelParam || decls.any fun d => d.type.hasLevelParam || d.value?.any (·.hasLevelParam)
+private def canonLevelsTable : Array (List Name) :=
+  Array.ofFn (n := 9) fun i => (List.range i.val).map canonLevelName
 
-private def canonicalizeKeyLevels (type : Expr) (decls : Array SharedDecl) :
-    Expr × Array SharedDecl × List Name × List Name :=
-  if !hasAnyLevelParam type decls then
-    (type, decls, [], [])
-  else
-    let levels := levelParamsOf type decls
-    if levels.isEmpty then
-      (type, decls, [], [])
+private def canonLsTable : Array (List Level) :=
+  Array.ofFn (n := 9) fun i => (canonLevelsTable[i.val]!).map mkLevelParam
+
+private def getCanonLevels (n : Nat) : List Name :=
+  if h : n < canonLevelsTable.size then canonLevelsTable[n]
+  else (List.range n).map canonLevelName
+
+private def getCanonLs (n : Nat) : List Level :=
+  if h : n < canonLsTable.size then canonLsTable[n]
+  else (getCanonLevels n).map mkLevelParam
+
+/-- Zero-`HashSet` first-occurrence collector of non-table-key universe parameters in `Level`,
+matching `collectLevelParams` order exactly. -/
+private partial def collectLevelFast (l : Level) (acc : Array Name) : Array Name :=
+  if !l.hasParam then acc
+  else match l with
+    | .succ u => collectLevelFast u acc
+    | .max u v | .imax u v => collectLevelFast v (collectLevelFast u acc)
+    | .param p => if isTableKeyName p || acc.contains p then acc else acc.push p
+    | _ => acc
+
+/-- Zero-`HashSet` first-occurrence collector of non-table-key universe parameters in `Expr`
+(falling back to DAG-memoized `collectLevelParams` at `approxDepth >= 32`), matching
+`collectLevelParams` order exactly. -/
+private partial def collectExprLevelsFast (e : Expr) (acc : Array Name) : Array Name :=
+  if !e.hasLevelParam then acc
+  else if e.approxDepth >= 32 then
+    let s := collectLevelParams {} e
+    s.params.foldl (init := acc) fun acc p => if isTableKeyName p || acc.contains p then acc else acc.push p
+  else match e with
+    | .sort u => collectLevelFast u acc
+    | .const _ us => us.foldl (fun a u => collectLevelFast u a) acc
+    | .app f a => collectExprLevelsFast a (collectExprLevelsFast f acc)
+    | .lam _ d b _ | .forallE _ d b _ => collectExprLevelsFast b (collectExprLevelsFast d acc)
+    | .letE _ t v b _ => collectExprLevelsFast b (collectExprLevelsFast v (collectExprLevelsFast t acc))
+    | .mdata _ b | .proj _ _ b => collectExprLevelsFast b acc
+    | _ => acc
+
+/-- Bounded pointer-keyed cache for `decls`'s first-occurrence universe parameters and canonicalized
+declarations. Owns each cached `Array SharedDecl` so pointer identity stays valid. -/
+private structure CanonDeclsEntry where
+  decls      : Array SharedDecl
+  levels     : Array Name
+  canonDecls : Array SharedDecl
+
+private builtin_initialize canonDeclsCacheRef : IO.Ref (Array CanonDeclsEntry) ← IO.mkRef #[]
+
+private unsafe def sameSharedObjUnsafe {α : Type} (a b : @& α) : Bool := ptrEq a b
+
+@[implemented_by sameSharedObjUnsafe]
+private def sameSharedObj {α : Type} (_a _b : @& α) : Bool := false
+
+private def getCanonDeclsEntry (decls : Array SharedDecl) : BaseIO CanonDeclsEntry := do
+  if decls.isEmpty then
+    return { decls, levels := #[], canonDecls := decls }
+  let cache ← canonDeclsCacheRef.get
+  for entry in cache do
+    if sameSharedObj entry.decls decls then
+      return entry
+  let mut lvls : Array Name := #[]
+  for d in decls do
+    if d.type.hasLevelParam then
+      lvls := collectExprLevelsFast d.type lvls
+    if let some v := d.value? then
+      if v.hasLevelParam then
+        lvls := collectExprLevelsFast v lvls
+  let canonDecls :=
+    if lvls.isEmpty then
+      decls
     else
-      let canonLevels := (List.range levels.length).map canonLevelName
-      let canonLs := canonLevels.map mkLevelParam
-      let canon (e : Expr) := if e.hasLevelParam then e.instantiateLevelParams levels canonLs else e
-      (canon type, decls.map fun d => { d with type := canon d.type, value? := d.value?.map canon }, levels, canonLevels)
+      let lList := lvls.toList
+      let canonLs := getCanonLs lvls.size
+      let canon (e : Expr) := if e.hasLevelParam then e.instantiateLevelParams lList canonLs else e
+      decls.map fun d => { d with type := canon d.type, value? := d.value?.map canon }
+  let entry : CanonDeclsEntry := { decls, levels := lvls, canonDecls }
+  canonDeclsCacheRef.modify fun c =>
+    if c.any (fun e => sameSharedObj e.decls decls) then c
+    else if c.size >= 16 then #[entry]
+    else c.push entry
+  return entry
+
+private def isArrayPrefix (pre full : Array Name) : Bool := Id.run do
+  if pre.size > full.size then return false
+  for h : i in *...pre.size do
+    if pre[i] != full[i]! then return false
+  return true
+
+private def canonicalizeKeyLevelsM (type : Expr) (decls : Array SharedDecl) :
+    BaseIO (Expr × Array SharedDecl × List Name × List Name) := do
+  if !type.hasLevelParam && decls.isEmpty then
+    return (type, decls, [], [])
+  let entry ← getCanonDeclsEntry decls
+  if !type.hasLevelParam then
+    if entry.levels.isEmpty then
+      return (type, decls, [], [])
+    else
+      return (type, entry.canonDecls, entry.levels.toList, getCanonLevels entry.levels.size)
+  let typeLevels := collectExprLevelsFast type #[]
+  if typeLevels.isEmpty then
+    if entry.levels.isEmpty then
+      return (type, decls, [], [])
+    else
+      return (type, entry.canonDecls, entry.levels.toList, getCanonLevels entry.levels.size)
+  if entry.levels.isEmpty then
+    let levels := typeLevels.toList
+    let canonLevels := getCanonLevels typeLevels.size
+    let canonLs := getCanonLs typeLevels.size
+    return (type.instantiateLevelParams levels canonLs, decls, levels, canonLevels)
+  if isArrayPrefix typeLevels entry.levels then
+    let levels := entry.levels.toList
+    let canonLevels := getCanonLevels entry.levels.size
+    let canonType := type.instantiateLevelParams typeLevels.toList (getCanonLs typeLevels.size)
+    return (canonType, entry.canonDecls, levels, canonLevels)
+  let mut merged := typeLevels
+  for p in entry.levels do
+    unless merged.contains p do
+      merged := merged.push p
+  let levels := merged.toList
+  let canonLevels := getCanonLevels merged.size
+  let canonLs := getCanonLs merged.size
+  let canon (e : Expr) := if e.hasLevelParam then e.instantiateLevelParams levels canonLs else e
+  let canonDecls := decls.map fun d => { d with type := canon d.type, value? := d.value?.map canon }
+  return (canon type, canonDecls, levels, canonLevels)
 
 /-- The states every instance search depends on. -/
 def sharedSynthInstanceGuards : Array (Environment → USize) := #[
@@ -1683,7 +1925,7 @@ private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : Me
   unless constantsIn scope.env key.type do
     trace[Meta.synthInstance.shared] "unshared (constants): {key.type}"; return none
   let absType := if fvars.isEmpty then key.type else key.type.abstract fvars
-  let (canonType, canonDecls, levels, canonLevels) := canonicalizeKeyLevels absType decls
+  let (canonType, canonDecls, levels, canonLevels) ← canonicalizeKeyLevelsM absType decls
   let ctx ← read
   let sharedKey : SharedSynthInstanceKey := {
     options := ← sharedCacheOptions (← getOptions)
@@ -1699,16 +1941,16 @@ private def sharedSlot? (key : SynthInstanceCacheKey) (maxResultSize : Nat) : Me
     | return none
   return some { shard, key := sharedKey, fvars, levels, canonLevels }
 
-/-- The answer stored for the problem at its depth, or a depth-free one stored at depth 0. -/
+/-- The answer stored for the problem at its depth, or a depth-free one stored at depth 0.
+Checks depth 0 first when `synthPendingDepth > 0` because nearly all entries are `depthFree`. -/
 private def SharedSlot.findStored? (slot : SharedSlot) : BaseIO (Option SharedSynthInstanceAnswer) := do
-  let answers := (← slot.shard.get).2
-  return match answers.find? slot.key with
-    | some a => some a
-    | none =>
-      if slot.key.synthPendingDepth == 0 then none else
-      match answers.find? { slot.key with synthPendingDepth := 0 } with
-      | some a => if a.depthFree then some a else none
-      | none => none
+  let (size, answers) ← slot.shard.get
+  if size == 0 then return none
+  if slot.key.synthPendingDepth == 0 then
+    return answers.find? slot.key
+  if let some a := answers.find? { slot.key with synthPendingDepth := 0 } then
+    if a.depthFree then return some a
+  return answers.find? slot.key
 
 /-- The stored answer, with the support's free variables and universe parameters put back. -/
 private def SharedSlot.find? (slot : SharedSlot) : BaseIO (Option (Option AbstractMVarsResult)) := do
@@ -1748,19 +1990,54 @@ private def SharedSlot.store (slot : SharedSlot) (value : Option AbstractMVarsRe
 private builtin_initialize sharedOutcomesEnabled : Bool ←
   return (← IO.getEnv "LEANER_DISABLE_SHARED_OUTCOMES") != some "1"
 
+private def typeSeedsOf (type : Expr) : Array FVarId :=
+  if !type.hasFVar then #[]
+  else (fvarsOf type #[]).filter (·.name != `__wild__)
+
+private def filterLocalInstsByClasses (allLocalInsts : LocalInstances) (classes : Array Name) :
+    LocalInstances := Id.run do
+  if allLocalInsts.isEmpty || classes.isEmpty then return #[]
+  let n := classes.size
+  if n == 1 then
+    let c0 := classes[0]!
+    let mut out : LocalInstances := #[]
+    for li in allLocalInsts do
+      if li.className == c0 then out := out.push li
+    return out
+  if n == 2 then
+    let c0 := classes[0]!
+    let c1 := classes[1]!
+    let mut out : LocalInstances := #[]
+    for li in allLocalInsts do
+      if li.className == c0 || li.className == c1 then out := out.push li
+    return out
+  if n <= 4 then
+    let mut out : LocalInstances := #[]
+    for li in allLocalInsts do
+      if classes.contains li.className then out := out.push li
+    return out
+  let mut out : LocalInstances := #[]
+  for li in allLocalInsts do
+    if (classes.binSearch li.className Name.quickLt).isSome then out := out.push li
+  return out
+
 /-- The key of the problem `type` posed under the local instances `insts`, as a slot without a shard yet
-(`SharedSlot.tagged`). Its support starts from the problem's own free variables, then the instances'.
-Universe parameters are named by position in the key: a search does not read their names. -/
-private def relevantSlotCore? (scope : SharedSynthInstanceScope) (type : Expr) (insts : LocalInstances)
-    (maxResultSize : Nat) (constantsChecked : Bool := false) : MetaM (Option SharedSlot) := do
+(`SharedSlot.tagged`). Its support starts from `typeSeeds` (the problem's own free variables), then the
+instances'. Universe parameters are named by position in the key: a search does not read their names. -/
+private def relevantSlotWithSeeds? (scope : SharedSynthInstanceScope) (type : Expr)
+    (typeSeeds : Array FVarId) (insts : LocalInstances) (maxResultSize : Nat)
+    (constantsChecked : Bool := false) : MetaM (Option SharedSlot) := do
   unless constantsChecked || constantsIn scope.env type do return none
-  let seeds := (fvarsOf type #[]).filter (·.name != `__wild__)
-  let seeds := insts.foldl (fun acc li => fvarsOf li.fvar acc) seeds
-  let some (support, decls) ← sharedSupportIn? scope.env seeds | return none
-  let fvars := support.map mkFVar
+  let (support, decls, fvars) ←
+    if typeSeeds.isEmpty && insts.isEmpty then
+      pure (#[], #[], #[])
+    else
+      let seeds := insts.foldl (fun acc li => fvarsOf li.fvar acc) typeSeeds
+      let some (support, decls) ← sharedSupportIn? scope.env seeds | return none
+      pure (support, decls, support.map mkFVar)
   let ctx ← read
   let absType := if fvars.isEmpty then type else type.abstract fvars
-  let (canonType, canonDecls, levels, canonLevels) := canonicalizeKeyLevels absType decls
+  let (canonType, canonDecls, levels, canonLevels) ← canonicalizeKeyLevelsM absType decls
   let some shard := scope.outcomeShards[0]? | return none
   let key : SharedSynthInstanceKey := {
     options := ← sharedCacheOptions (← getOptions), configKey := ctx.configKey, univApprox := ctx.univApprox,
@@ -1826,11 +2103,12 @@ read the local instances of `classes`: the run's instances of these classes tell
 outcomes that read the same classes. The class set belongs to the key: other outcomes of the problem,
 which read more classes, may agree on these instances and not apply. -/
 private def outcomeSlotWith? (scope : SharedSynthInstanceScope) (base : SharedSlot) (type : Expr)
-    (allLocalInsts : LocalInstances) (classes : Array Name) (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
-  let relevant :=
-    if allLocalInsts.isEmpty then #[]
-    else allLocalInsts.filter fun li => (classes.binSearch li.className Name.quickLt).isSome
-  let slot? ← if relevant.isEmpty then pure (some base) else relevantSlotCore? scope type relevant maxResultSize (constantsChecked := true)
+    (typeSeeds : Array FVarId) (allLocalInsts : LocalInstances) (classes : Array Name)
+    (maxResultSize : Nat) : MetaM (Option SharedSlot) := do
+  let relevant := filterLocalInstsByClasses allLocalInsts classes
+  let slot? ←
+    if relevant.isEmpty then pure (some base)
+    else relevantSlotWithSeeds? scope type typeSeeds relevant maxResultSize (constantsChecked := true)
   return slot?.map (·.tagged scope `_relevant (hash classes))
 
 private def outcomePrintPart : Nat → Expr → UInt64
@@ -1870,8 +2148,10 @@ private def shareOutcomes (outcomes : Array (Expr × Option SynthInstance.Answer
   let some scope ← sharedScope? | return
   let allLocalInsts ← getLocalInstances
   for (type, answer?, reads) in outcomes do
-    let some base ← relevantSlotCore? scope type #[] maxResultSize | continue
-    let some slot ← outcomeSlotWith? scope base type allLocalInsts reads.classes maxResultSize | continue
+    unless constantsIn scope.env type do continue
+    let typeSeeds := typeSeedsOf type
+    let some base ← relevantSlotWithSeeds? scope type typeSeeds #[] maxResultSize (constantsChecked := true) | continue
+    let some slot ← outcomeSlotWith? scope base type typeSeeds allLocalInsts reads.classes maxResultSize | continue
     let some stored := slot.stored? answer? | continue
     slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree }
     let print := outcomePrint type
@@ -1885,9 +2165,11 @@ private def shareRootOutcome (cacheKeyType : Expr) (abstResult? : Option Abstrac
   unless sharedOutcomesEnabled do return
   let some reads := reads? | return
   let some scope ← sharedScope? | return
-  let some base ← relevantSlotCore? scope cacheKeyType #[] maxResultSize | return
+  unless constantsIn scope.env cacheKeyType do return
+  let typeSeeds := typeSeedsOf cacheKeyType
+  let some base ← relevantSlotWithSeeds? scope cacheKeyType typeSeeds #[] maxResultSize (constantsChecked := true) | return
   let allLocalInsts ← getLocalInstances
-  let some slot ← outcomeSlotWith? scope base cacheKeyType allLocalInsts reads.classes maxResultSize | return
+  let some slot ← outcomeSlotWith? scope base cacheKeyType typeSeeds allLocalInsts reads.classes maxResultSize | return
   let some stored := slot.storedRoot? abstResult? | return
   slot.insert { stored with classSets := #[reads.classes], depthFree := reads.depthFree }
   let print := outcomePrint cacheKeyType
@@ -1895,22 +2177,23 @@ private def shareRootOutcome (cacheKeyType : Expr) (abstResult? : Option Abstrac
   (base.tagged scope `_classSets 0).addClassSet reads.classes
 
 /-- The outcome of `type` shared under the run's local instances of the classes it read.
-Deduplicates `relevantSlotCore?` across `entry.classSets` that select the same local instances. -/
+Deduplicates `relevantSlotWithSeeds?` across `entry.classSets` that select the same local instances. -/
 private def sharedOutcome? (type : Expr) (maxResultSize : Nat) :
     MetaM (Option (SharedSlot × SharedSynthInstanceAnswer × Array Name)) := do
   unless sharedOutcomesEnabled do return none
   unless (← outcomePrintsRef.get).contains (outcomePrint type) do return none
   let some scope ← sharedScope? | return none
   unless constantsIn scope.env type do return none
-  let some base ← relevantSlotCore? scope type #[] maxResultSize (constantsChecked := true) | return none
+  let typeSeeds := typeSeedsOf type
+  let some base ← relevantSlotWithSeeds? scope type typeSeeds #[] maxResultSize (constantsChecked := true) | return none
   let index := base.tagged scope `_classSets 0
-  let some entry := (← index.shard.get).2.find? { index.key with synthPendingDepth := 0 } | return none
+  let (idxSize, idxMap) ← index.shard.get
+  if idxSize == 0 then return none
+  let some entry := idxMap.find? { index.key with synthPendingDepth := 0 } | return none
   let allLocalInsts ← getLocalInstances
   let mut lastRelevant? : Option (LocalInstances × Option SharedSlot) := none
   for classes in entry.classSets do
-    let relevant :=
-      if allLocalInsts.isEmpty then #[]
-      else allLocalInsts.filter fun li => (classes.binSearch li.className Name.quickLt).isSome
+    let relevant := filterLocalInstsByClasses allLocalInsts classes
     let slot? ←
       if relevant.isEmpty then
         pure (some base)
@@ -1919,11 +2202,11 @@ private def sharedOutcome? (type : Expr) (maxResultSize : Nat) :
           if prev == relevant then
             pure prevSlot?
           else
-            let s? ← relevantSlotCore? scope type relevant maxResultSize (constantsChecked := true)
+            let s? ← relevantSlotWithSeeds? scope type typeSeeds relevant maxResultSize (constantsChecked := true)
             lastRelevant? := some (relevant, s?)
             pure s?
         | none =>
-          let s? ← relevantSlotCore? scope type relevant maxResultSize (constantsChecked := true)
+          let s? ← relevantSlotWithSeeds? scope type typeSeeds relevant maxResultSize (constantsChecked := true)
           lastRelevant? := some (relevant, s?)
           pure s?
     let some slot := slot?.map (·.tagged scope `_relevant (hash classes)) | continue

@@ -15,7 +15,8 @@ open Lean Elab Tactic
 @[noinline] def builtTerms (f a : Expr) (n : Name) (us : List Level) (v k : Nat) : Array Expr :=
   if k > 9 then #[] else
     #[.app f a, .const n us, mkConst n us, .lit (.natVal v), mkRawNatLit (v + 1), .lam n f a .default,
-      .forallE n f a .default, mkAppN f #[a, a], mkAppB f a f, mkApp3 f a a f, mkApp4 f a a a f]
+      .forallE n f a .default, mkAppN f #[a, a], mkAppB f a f, mkApp3 f a a f, mkApp4 f a a a f,
+      mkApp5 f a a a a f, mkApp6 f a a a a a f]
 
 def sharedCount : Nat × Nat :=
   let (f, a, n, us) := (mkConst `f, mkConst `a, Name.mkSimple "c", [Level.zero])
@@ -71,7 +72,7 @@ def redirects(bundle):
 def check(lean, root, env):
     shared = build_bundle(lean, root, env, "shared")
     anew = build_bundle(lean, root, env, "anew", "--no-shared-terms")
-    assert len(redirects(shared)) == 11 and not redirects(anew), (redirects(shared), redirects(anew))
+    assert len(redirects(shared)) == 13 and not redirects(anew), (redirects(shared), redirects(anew))
     assert verdicts(lean, root, env)[0] == [False, True], "interpreted code builds each term anew"
     got, log = verdicts(lean, root, env, shared)
     assert got == [True, False] and "native tactics loaded" in log, (got, log)

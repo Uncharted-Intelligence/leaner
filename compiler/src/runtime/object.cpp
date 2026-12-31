@@ -26,7 +26,7 @@ Modified by Uncharted Intelligence for Leaner (see NOTICE).
 #include "runtime/buffer.h"
 #include "runtime/io.h"
 #include "runtime/compact.h"
-#include "runtime/hash.h"
+#include "runtime/turbo_compat.h"
 
 #if defined(__GLIBC__) || defined(__APPLE__)
     #define LEAN_SUPPORTS_BACKTRACE 1
@@ -2685,8 +2685,123 @@ extern "C" LEAN_EXPORT object * lean_string_append(object * s1, object * s2) {
     return r;
 }
 
+static inline bool string_bytes_eq(char const * p1, char const * p2, size_t sz) {
+    if (sz <= 8) {
+        if (sz >= 4) {
+            uint32_t a1, a2, b1, b2;
+            std::memcpy(&a1, p1, 4);
+            std::memcpy(&a2, p2, 4);
+            std::memcpy(&b1, p1 + sz - 4, 4);
+            std::memcpy(&b2, p2 + sz - 4, 4);
+            return ((a1 ^ a2) | (b1 ^ b2)) == 0;
+        }
+        if (sz == 3) {
+            uint16_t a1, a2;
+            std::memcpy(&a1, p1, 2);
+            std::memcpy(&a2, p2, 2);
+            return a1 == a2;
+        }
+        return sz <= 1 || p1[0] == p2[0];
+    }
+    if (sz <= 16) {
+        uint64_t a1, a2, b1, b2;
+        std::memcpy(&a1, p1, 8);
+        std::memcpy(&a2, p2, 8);
+        std::memcpy(&b1, p1 + sz - 8, 8);
+        std::memcpy(&b2, p2 + sz - 8, 8);
+        return ((a1 ^ a2) | (b1 ^ b2)) == 0;
+    }
+    if (sz <= 64) {
+        size_t off = 0;
+        do {
+            uint64_t a1, a2;
+            std::memcpy(&a1, p1 + off, 8);
+            std::memcpy(&a2, p2 + off, 8);
+            if (a1 != a2) return false;
+            off += 8;
+        } while (off + 8 < sz);
+        uint64_t b1, b2;
+        std::memcpy(&b1, p1 + sz - 8, 8);
+        std::memcpy(&b2, p2 + sz - 8, 8);
+        return b1 == b2;
+    }
+    return std::memcmp(p1, p2, sz) == 0;
+}
+
+static inline int string_bytes_cmp(char const * p1, size_t sz1, char const * p2, size_t sz2) {
+    size_t min_sz = sz1 < sz2 ? sz1 : sz2;
+    if (min_sz == 0) {
+        return (sz1 > sz2) - (sz1 < sz2);
+    }
+    unsigned char c1 = static_cast<unsigned char>(p1[0]);
+    unsigned char c2 = static_cast<unsigned char>(p2[0]);
+    if (c1 != c2) {
+        return c1 < c2 ? -1 : 1;
+    }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (min_sz >= 8) {
+        if (min_sz <= 64) {
+            size_t off = 0;
+            do {
+                uint64_t w1, w2;
+                std::memcpy(&w1, p1 + off, 8);
+                std::memcpy(&w2, p2 + off, 8);
+                if (w1 != w2) {
+                    return __builtin_bswap64(w1) < __builtin_bswap64(w2) ? -1 : 1;
+                }
+                off += 8;
+            } while (off + 8 <= min_sz);
+            if (off < min_sz) {
+                uint64_t w1, w2;
+                std::memcpy(&w1, p1 + min_sz - 8, 8);
+                std::memcpy(&w2, p2 + min_sz - 8, 8);
+                if (w1 != w2) {
+                    return __builtin_bswap64(w1) < __builtin_bswap64(w2) ? -1 : 1;
+                }
+            }
+            return (sz1 > sz2) - (sz1 < sz2);
+        }
+        uint64_t w1, w2;
+        std::memcpy(&w1, p1, 8);
+        std::memcpy(&w2, p2, 8);
+        if (w1 != w2) {
+            return __builtin_bswap64(w1) < __builtin_bswap64(w2) ? -1 : 1;
+        }
+        int r = std::memcmp(p1 + 8, p2 + 8, min_sz - 8);
+        if (r != 0) return r;
+        return (sz1 > sz2) - (sz1 < sz2);
+    }
+    if (min_sz >= 4) {
+        uint32_t w1, w2;
+        std::memcpy(&w1, p1, 4);
+        std::memcpy(&w2, p2, 4);
+        if (w1 != w2) {
+            return __builtin_bswap32(w1) < __builtin_bswap32(w2) ? -1 : 1;
+        }
+        if (min_sz > 4) {
+            std::memcpy(&w1, p1 + min_sz - 4, 4);
+            std::memcpy(&w2, p2 + min_sz - 4, 4);
+            if (w1 != w2) {
+                return __builtin_bswap32(w1) < __builtin_bswap32(w2) ? -1 : 1;
+            }
+        }
+        return (sz1 > sz2) - (sz1 < sz2);
+    }
+    for (size_t i = 1; i < min_sz; ++i) {
+        unsigned char a = static_cast<unsigned char>(p1[i]);
+        unsigned char b = static_cast<unsigned char>(p2[i]);
+        if (a != b) return a < b ? -1 : 1;
+    }
+    return (sz1 > sz2) - (sz1 < sz2);
+#else
+    int r = std::memcmp(p1, p2, min_sz);
+    if (r != 0) return r;
+    return (sz1 > sz2) - (sz1 < sz2);
+#endif
+}
+
 extern "C" LEAN_EXPORT bool lean_string_eq_cold(b_lean_obj_arg s1, b_lean_obj_arg s2) {
-    return std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), lean_string_size(s1)) == 0;
+    return string_bytes_eq(lean_string_cstr(s1), lean_string_cstr(s2), lean_string_size(s1));
 }
 
 extern "C" LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_arg a2) {
@@ -2695,27 +2810,25 @@ extern "C" LEAN_EXPORT bool lean_sarray_eq_cold(b_lean_obj_arg a1, b_lean_obj_ar
 }
 
 bool string_eq(object * s1, char const * s2) {
-    if (lean_string_size(s1) != strlen(s2) + 1)
+    size_t sz = lean_string_size(s1);
+    if (sz != strlen(s2) + 1)
         return false;
-    return std::memcmp(lean_string_cstr(s1), s2, lean_string_size(s1)) == 0;
+    return string_bytes_eq(lean_string_cstr(s1), s2, sz);
 }
 
 extern "C" LEAN_EXPORT bool lean_string_lt(object * s1, object * s2) {
-    size_t sz1 = lean_string_size(s1) - 1; // ignore null char in the end
-    size_t sz2 = lean_string_size(s2) - 1; // ignore null char in the end
-    int r      = std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), std::min(sz1, sz2));
-    return r < 0 || (r == 0 && sz1 < sz2);
+    if (s1 == s2) return false;
+    return string_bytes_cmp(lean_string_cstr(s1), lean_string_size(s1) - 1,
+                            lean_string_cstr(s2), lean_string_size(s2) - 1) < 0;
 }
 
 // Constructor indices of `Ordering`: lt = 0, eq = 1, gt = 2.
 extern "C" LEAN_EXPORT uint8_t lean_string_compare(b_obj_arg s1, b_obj_arg s2) {
-    size_t sz1 = lean_string_size(s1) - 1; // ignore null char in the end
-    size_t sz2 = lean_string_size(s2) - 1; // ignore null char in the end
-    int r      = std::memcmp(lean_string_cstr(s1), lean_string_cstr(s2), std::min(sz1, sz2));
+    if (s1 == s2) return 1;
+    int r = string_bytes_cmp(lean_string_cstr(s1), lean_string_size(s1) - 1,
+                             lean_string_cstr(s2), lean_string_size(s2) - 1);
     if (r < 0) return 0;
     if (r > 0) return 2;
-    if (sz1 < sz2) return 0;
-    if (sz1 > sz2) return 2;
     return 1;
 }
 
@@ -3266,20 +3379,46 @@ extern "C" LEAN_EXPORT obj_res lean_copy_expand_array(obj_arg a, bool expand) {
     if (expand) cap = (cap + 1) * 2;
     lean_assert(!expand || cap > sz);
     object * r     = lean_alloc_array(sz, cap);
-    if (lean_array_is_marked_linear(a)) lean_array_mark_linear_core(r);
+    if (LEAN_UNLIKELY(lean_array_is_marked_linear(a))) lean_array_mark_linear_core(r);
     object ** it   = lean_array_cptr(a);
-    object ** end  = it + sz;
     object ** dest = lean_array_cptr(r);
-    if (lean_is_exclusive(a)) {
+    int rc = lean_turbo_get_rc(a);
+    if (rc == 1) {
         // transfer ownership of elements directly instead of inc+dec
-        memcpy(dest, it, sz * sizeof(object *));
-        lean_dealloc(a, lean_array_byte_size(a));
-    } else {
-        for (; it != end; ++it, ++dest) {
-            *dest = *it;
-            lean_inc(*it);
+        if (sz > 0) memcpy(dest, it, sz * sizeof(object *));
+#if defined(LEAN_MIMALLOC) && defined(MI_MALLOC_VERSION) && MI_MALLOC_VERSION >= 30000
+        size_t byte_sz = lean_array_byte_size(a);
+        if (LEAN_LIKELY(byte_sz <= MI_SMALL_SIZE_MAX)) {
+            mi_free_small(a);
+        } else {
+            mi_free_size(a, byte_sz);
         }
-        lean_dec(a);
+#else
+        lean_dealloc(a, lean_array_byte_size(a));
+#endif
+    } else if (rc == 0) {
+        // Persistent array: every element is a scalar or persistent (m_rc == 0), and `a` needs no `dec`.
+        if (sz > 0) {
+#ifndef NDEBUG
+            for (size_t i = 0; i < sz; ++i) {
+                lean_assert(lean_is_scalar(it[i]) || lean_is_persistent(it[i]));
+            }
+#endif
+            memcpy(dest, it, sz * sizeof(object *));
+        }
+    } else {
+        if (sz > 0) {
+            memcpy(dest, it, sz * sizeof(object *));
+            object ** end = it + sz;
+            for (; it != end; ++it) {
+                object * elem = *it;
+                if (!lean_is_scalar(elem)) {
+                    int erc = lean_turbo_get_rc(elem);
+                    if (erc != 0) lean_inc_ref(elem);
+                }
+            }
+        }
+        lean_dec_ref(a);
     }
     return r;
 }
@@ -3336,32 +3475,73 @@ inline size_t name_eq_set_idx(lean_object * a, lean_object * b) {
     return (h >> 12) & (name_eq_cache::NUM_SETS - 1);
 }
 
-bool name_eq_core(b_lean_obj_arg n1, b_lean_obj_arg n2) {
+static inline bool name_str_eq(b_lean_obj_arg s1, b_lean_obj_arg s2) {
+    if (s1 == s2) return true;
+    size_t sz = lean_string_size(s1);
+    if (sz != lean_string_size(s2)) return false;
+    return string_bytes_eq(lean_string_cstr(s1), lean_string_cstr(s2), sz);
+}
+
+__attribute__((noinline))
+uint8 name_eq_core(b_lean_obj_arg n1, b_lean_obj_arg n2) {
     while (true) {
         lean_assert(!lean_is_scalar(n1));
         lean_assert(!lean_is_scalar(n2));
         lean_assert(n1 && n2);
-        if (lean_ptr_tag(n1) != lean_ptr_tag(n2))
-            return false;
-        if (lean_ptr_tag(n1) == 1) {
-            if (!lean_string_eq(lean_ctor_get(n1, 1), lean_ctor_get(n2, 1)))
-                return false;
+        uint8_t tag = lean_ptr_tag(n1);
+        if (tag != lean_ptr_tag(n2))
+            return 0;
+        if (tag == 1) {
+            if (!name_str_eq(lean_ctor_get(n1, 1), lean_ctor_get(n2, 1)))
+                return 0;
         } else {
             if (!lean_nat_eq(lean_ctor_get(n1, 1), lean_ctor_get(n2, 1)))
-                return false;
+                return 0;
         }
         n1 = lean_ctor_get(n1, 0);
         n2 = lean_ctor_get(n2, 0);
         if (n1 == n2)
-            return true;
+            return 1;
         if (lean_is_scalar(n1) != lean_is_scalar(n2))
-            return false;
-        /*
-        // The `return false` in the following `if` is seldom reached.
-        if (lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
-            return false;
-        */
+            return 0;
     }
+}
+
+__attribute__((noinline))
+uint8 name_eq_persistent_miss(
+    b_lean_obj_arg n1, b_lean_obj_arg n2,
+    lean_object * a, lean_object * b,
+    name_eq_cache * cache, name_eq_cache::set * s, uint64_t generation)
+{
+    bool r = name_eq_core(n1, n2);
+    if (r) {
+        if (LEAN_UNLIKELY(cache->m_generation != generation)) {
+            memset(cache->m_sets, 0, sizeof(cache->m_sets));
+            cache->m_generation = generation;
+        }
+        s->m_way[1] = s->m_way[0];
+        s->m_way[0] = name_eq_cache::entry { a, b };
+    }
+    return r;
+}
+
+__attribute__((noinline))
+uint8 name_eq_persistent_mt(b_lean_obj_arg n1, b_lean_obj_arg n2) {
+    lean_object * a = n1 < n2 ? n1 : n2;
+    lean_object * b = n1 < n2 ? n2 : n1;
+    name_eq_cache & cache = g_name_eq_cache;
+    size_t idx = name_eq_set_idx(a, b);
+    uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
+    name_eq_cache::set & s = cache.m_sets[idx];
+    if (LEAN_LIKELY(cache.m_generation == generation)) {
+        if (s.m_way[0].m_a == a && s.m_way[0].m_b == b)
+            return true;
+        if (s.m_way[1].m_a == a && s.m_way[1].m_b == b) {
+            std::swap(s.m_way[0], s.m_way[1]);
+            return true;
+        }
+    }
+    return name_eq_persistent_miss(n1, n2, a, b, &cache, &s, generation);
 }
 }
 
@@ -3379,31 +3559,25 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2) 
     if (lean_is_scalar(n1) != lean_is_scalar(n2) || lean_name_hash_ptr(n1) != lean_name_hash_ptr(n2))
         return false;
     // both are non-scalar here: the only scalar name is `anonymous`, and two of it are pointer-equal
-    if (LEAN_LIKELY(lean_is_persistent(n1) && lean_is_persistent(n2))) {
-        lean_object * a = n1 < n2 ? n1 : n2;
-        lean_object * b = n1 < n2 ? n2 : n1;
-        name_eq_cache & cache = LEAN_LIKELY(g_single_threaded) ? g_st_name_eq_cache : g_name_eq_cache;
-        size_t idx = name_eq_set_idx(a, b);
-        uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
-        name_eq_cache::set & s = cache.m_sets[idx];
-        if (LEAN_LIKELY(cache.m_generation == generation)) {
-            if (s.m_way[0].m_a == a && s.m_way[0].m_b == b)
-                return true;
-            if (s.m_way[1].m_a == a && s.m_way[1].m_b == b) {
-                std::swap(s.m_way[0], s.m_way[1]);
-                return true;
+    if (LEAN_LIKELY((lean_turbo_get_rc(n1) | lean_turbo_get_rc(n2)) == 0)) {
+        if (LEAN_LIKELY(g_single_threaded)) {
+            lean_object * a = n1 < n2 ? n1 : n2;
+            lean_object * b = n1 < n2 ? n2 : n1;
+            name_eq_cache & cache = g_st_name_eq_cache;
+            size_t idx = name_eq_set_idx(a, b);
+            uint64_t generation = g_name_eq_generation.load(std::memory_order_relaxed);
+            name_eq_cache::set & s = cache.m_sets[idx];
+            if (LEAN_LIKELY(cache.m_generation == generation)) {
+                if (s.m_way[0].m_a == a && s.m_way[0].m_b == b)
+                    return true;
+                if (s.m_way[1].m_a == a && s.m_way[1].m_b == b) {
+                    std::swap(s.m_way[0], s.m_way[1]);
+                    return true;
+                }
             }
+            return name_eq_persistent_miss(n1, n2, a, b, &cache, &s, generation);
         }
-        bool r = name_eq_core(n1, n2);
-        if (r) {
-            if (LEAN_UNLIKELY(cache.m_generation != generation)) {
-                memset(cache.m_sets, 0, sizeof(cache.m_sets));
-                cache.m_generation = generation;
-            }
-            s.m_way[1] = s.m_way[0];
-            s.m_way[0] = name_eq_cache::entry { a, b };
-        }
-        return r;
+        return name_eq_persistent_mt(n1, n2);
     }
     return name_eq_core(n1, n2);
 }

@@ -29,6 +29,8 @@ In `pool` mode results arrive as workers finish, which is not request order.
 from __future__ import annotations
 
 import json
+import os
+import selectors
 import subprocess
 import threading
 import time
@@ -41,6 +43,26 @@ from .binary import LeanerEnv
 from .errors import LeanerError, LeanerUsageError
 from .options import BatchOptions
 from .results import CheckResult, TermResult
+
+_WRITE_CHUNK_BYTES = 16_384
+
+
+def _dump_line_bytes(row: Mapping[str, Any]) -> bytes:
+    return (
+        json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _find_duplicate_ids(ids: list[str]) -> list[str]:
+    seen: set[str] = set()
+    dupes: set[str] = set()
+    for rid in ids:
+        if rid in seen:
+            dupes.add(rid)
+        else:
+            seen.add(rid)
+    return sorted(dupes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +163,7 @@ class BatchChecker:
         self.last_stderr: str = ""
 
     # ---------------------------------------------------------------- core --
-    def _run(self, payload: str, extra_args: Sequence[str] = ()) -> list[dict[str, Any]]:
+    def _run(self, payload: bytes, extra_args: Sequence[str] = ()) -> list[dict[str, Any]]:
         args = [*self.options.to_args(), *extra_args]
         command = self.env.command(*args)
         stderr_target: Any = subprocess.PIPE
@@ -156,28 +178,30 @@ class BatchChecker:
                 input=payload,
                 stdout=subprocess.PIPE,
                 stderr=stderr_target,
-                text=True,
                 cwd=self.env.cwd,
                 env=self.env.environ(),
             )
         finally:
             if handle is not None:
                 handle.close()
-        self.last_stderr = proc.stderr or ""
+        self.last_stderr = (
+            proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+        )
         if proc.returncode == 2:
             # Exit 2 is the binary's "I do not understand this argument".
             detail = self.last_stderr.strip().splitlines()
             reason = detail[0] if detail else " ".join(command)
             raise LeanerUsageError(f"Leaner refused these arguments: {reason}")
         rows: list[dict[str, Any]] = []
-        for line in (proc.stdout or "").splitlines():
-            line = line.strip()
-            if not line:
+        for raw_line in (proc.stdout or b"").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
+                obj = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                preview = raw_line[:200].decode("utf-8", errors="replace")
+                raise LeanerError(f"Leaner emitted a non-JSON line: {preview}") from exc
             if isinstance(obj, dict):
                 rows.append(obj)
         if not rows and proc.returncode != 0:
@@ -199,12 +223,12 @@ class BatchChecker:
             return []
         ids = [r.id for r in reqs]
         if len(set(ids)) != len(ids):
-            dupes = sorted({i for i in ids if ids.count(i) > 1})
+            dupes = _find_duplicate_ids(ids)
             raise LeanerUsageError(
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
             )
-        payload = "".join(json.dumps(r.to_json(), ensure_ascii=False) + "\n" for r in reqs)
+        payload = b"".join(_dump_line_bytes(r.to_json()) for r in reqs)
         rows = self._run(payload)
         by_id = {str(row.get("id")): row for row in rows}
         missing = [i for i in ids if i not in by_id]
@@ -220,7 +244,7 @@ class BatchChecker:
         reqs = [_coerce(r, i) for i, r in enumerate(requests)]
         if not reqs:
             return iter(())
-        payload = "".join(json.dumps(r.to_json(), ensure_ascii=False) + "\n" for r in reqs)
+        payload = b"".join(_dump_line_bytes(r.to_json()) for r in reqs)
         return iter([CheckResult.from_json(row) for row in self._run(payload)])
 
     def check_one(self, cmd: str, *, id: str = "check", target: str | None = None,
@@ -232,7 +256,7 @@ class BatchChecker:
     def check_terms(self, lines: Iterable[str]) -> list[TermResult]:
         """Kernel-check pre-elaborated terms in the wire format `--mode encode`
         produces. No parser and no elaborator are involved."""
-        payload = "".join(l if l.endswith("\n") else l + "\n" for l in lines)
+        payload = "".join(l if l.endswith("\n") else l + "\n" for l in lines).encode("utf-8")
         if not payload:
             return []
         saved, self.options.mode = self.options.mode, "kernel"
@@ -287,14 +311,19 @@ class ResidentChecker:
                 f"the other modes answer in request order from a batch read up front"
             )
         self.stderr_path = Path(stderr_path) if stderr_path is not None else None
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_handle: Any = None
         #: Serializes writes to the engine: `cancel` may be called from another thread while a
-        #: `check_unordered` is being consumed.
+        #: `check_unordered` is being consumed, and large batches stream from a writer thread.
         self._write_lock = threading.Lock()
+        #: Guards `_unread` across the main reader thread and an active pipelined writer thread.
+        self._unread_lock = threading.Lock()
         #: Ids of the last batch sent whose verdicts have not been read. A batch that is not read to its
         #: end leaves them here, and their verdicts in the pipe.
         self._unread: set[str] = set()
+        self._rx_buf = bytearray()
+        self._writer_thread: threading.Thread | None = None
+        self._writer_stop: threading.Event | None = None
         #: Batches checked and verdicts returned by this object, for monitoring.
         self.batches = 0
         self.verdicts = 0
@@ -316,29 +345,52 @@ class ResidentChecker:
             self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
             self._stderr_handle = self.stderr_path.open("ab", buffering=0)
             stderr_target = self._stderr_handle
+        self._rx_buf.clear()
         self._proc = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr_target,
-            text=True,
-            bufsize=1,
             cwd=self.env.cwd,
             env=self.env.environ(),
         )
 
     def close(self) -> None:
         """Close the engine's stdin, which ends it, and wait for it."""
+        stop, self._writer_stop = self._writer_stop, None
+        writer, self._writer_thread = self._writer_thread, None
+        if stop is not None:
+            stop.set()
         proc, self._proc = self._proc, None
-        self._unread = set()
+        self._rx_buf.clear()
+        with self._unread_lock:
+            self._unread = set()
         if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-                proc.wait(timeout=30)
-            except Exception:
+            if writer is not None and writer.is_alive():
+                # An abandoned huge batch can leave the writer blocked on a full
+                # stdin pipe; terminating the engine unblocks both ends at once.
                 proc.kill()
-                proc.wait(timeout=30)
+                writer.join(timeout=5)
+                try:
+                    proc.wait(timeout=30)
+                except Exception:
+                    pass
+            else:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                    proc.wait(timeout=30)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=30)
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
+        elif writer is not None and writer.is_alive():
+            writer.join(timeout=5)
         if self._stderr_handle is not None:
             self._stderr_handle.close()
             self._stderr_handle = None
@@ -355,32 +407,155 @@ class ResidentChecker:
         """Send a batch and yield its raw verdicts as they arrive."""
         return self._exchange_rows([r.to_json() for r in reqs])
 
-    def _write(self, payload: str) -> None:
+    def _write_bytes(self, payload: bytes) -> None:
         proc = self._proc
         assert proc is not None and proc.stdin is not None
         with self._write_lock:
             proc.stdin.write(payload)
             proc.stdin.flush()
 
+    def _readline_bytes(self, proc: subprocess.Popen[bytes]) -> bytes:
+        assert proc.stdout is not None
+        if os.name != "posix":
+            return proc.stdout.readline()
+        buf = self._rx_buf
+        fd = proc.stdout.fileno()
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line = bytes(buf[: nl + 1])
+                del buf[: nl + 1]
+                return line
+            try:
+                chunk = os.read(fd, 65_536)
+            except InterruptedError:
+                continue
+            if not chunk:
+                if buf:
+                    line = bytes(buf)
+                    buf.clear()
+                    return line
+                return b""
+            buf.extend(chunk)
+
+    def _try_readline_nonblock(
+        self, proc: subprocess.Popen[bytes], sel: selectors.BaseSelector, timeout: float
+    ) -> tuple[bool, bytes]:
+        """Return `(got_event, line)` using raw fd reads so `selectors` never races user-space buffering."""
+        assert proc.stdout is not None
+        buf = self._rx_buf
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            return True, line
+        if not sel.select(timeout=timeout):
+            return False, b""
+        fd = proc.stdout.fileno()
+        try:
+            chunk = os.read(fd, 65_536)
+        except InterruptedError:
+            return False, b""
+        if not chunk:
+            if buf:
+                line = bytes(buf)
+                buf.clear()
+                return True, line
+            return True, b""
+        buf.extend(chunk)
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            return True, line
+        return False, b""
+
     def _drain(self) -> None:
         """Cancel and read off what the previous batch left unread. Verdicts are matched to requests by
         id: left in the pipe, one of them was taken for the verdict of a request of the next batch with
         the same id, and the ids a batch gets by default are the same in every batch."""
-        stale, self._unread = self._unread, set()
+        stop, self._writer_stop = self._writer_stop, None
+        writer, self._writer_thread = self._writer_thread, None
+        if stop is not None:
+            stop.set()
         proc = self._proc
-        if not stale or proc is None or proc.stdout is None:
+        if proc is None or proc.stdout is None:
+            with self._unread_lock:
+                self._unread = set()
+            if writer is not None and writer.is_alive():
+                writer.join(timeout=5)
             return
+
+        # If a previous pipelined writer is still pushing an in-flight chunk,
+        # drain stdout concurrently so the engine cannot block on a full stdout
+        # pipe while the writer blocks on stdin.
+        if writer is not None and writer.is_alive():
+            if os.name == "posix":
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
+                    while writer.is_alive():
+                        got, line = self._try_readline_nonblock(proc, sel, 0.01)
+                        if not got:
+                            continue
+                        if not line:
+                            writer.join(timeout=5)
+                            return self.close()
+                        try:
+                            rid = str(json.loads(line).get("id"))
+                        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+                            continue
+                        with self._unread_lock:
+                            self._unread.discard(rid)
+                finally:
+                    sel.close()
+            writer.join(timeout=5)
+
+        with self._unread_lock:
+            stale, self._unread = self._unread, set()
+        if not stale:
+            return
+        # Send cancels in bounded chunks while draining available stdout in
+        # between so even thousands of abandoned ids cannot fill the pipes.
+        stale_sorted = sorted(stale)
+        sel: selectors.BaseSelector | None = None
+        if os.name == "posix" and len(stale_sorted) > 256:
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout.fileno(), selectors.EVENT_READ)
         try:
-            self._write("".join(json.dumps({"op": "cancel", "id": rid}) + "\n" for rid in sorted(stale)))
-        except (BrokenPipeError, OSError):
-            return self.close()
+            for start in range(0, len(stale_sorted), 256):
+                batch_ids = [rid for rid in stale_sorted[start : start + 256] if rid in stale]
+                if batch_ids:
+                    try:
+                        self._write_bytes(
+                            b"".join(
+                                _dump_line_bytes({"op": "cancel", "id": rid})
+                                for rid in batch_ids
+                            )
+                        )
+                    except (BrokenPipeError, OSError):
+                        return self.close()
+                if sel is not None:
+                    while stale:
+                        got, line = self._try_readline_nonblock(proc, sel, 0.0)
+                        if not got:
+                            break
+                        if not line:
+                            return self.close()
+                        try:
+                            stale.discard(str(json.loads(line).get("id")))
+                        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+                            continue
+        finally:
+            if sel is not None:
+                sel.close()
         while stale:
-            line = proc.stdout.readline()
+            line = self._readline_bytes(proc)
             if not line:
                 return self.close()
             try:
                 stale.discard(str(json.loads(line).get("id")))
-            except (json.JSONDecodeError, AttributeError):
+            except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
                 continue
 
     def _exchange_rows(self, rows: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -389,7 +564,7 @@ class ResidentChecker:
             return
         ids = [str(r["id"]) for r in rows]
         if len(set(ids)) != len(ids):
-            dupes = sorted({i for i in ids if ids.count(i) > 1})
+            dupes = _find_duplicate_ids(ids)
             raise LeanerUsageError(
                 f"request ids must be unique to match verdicts to requests; repeated: "
                 f"{', '.join(dupes[:5])}"
@@ -398,44 +573,146 @@ class ResidentChecker:
         self.start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None and proc.stdout is not None
-        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        try:
-            self._write(payload)
-        except (BrokenPipeError, OSError) as exc:
-            self.close()
-            raise LeanerError(
-                "Leaner exited before the batch could be sent; it is restarted on the next call"
-            ) from exc
-        pending = self._unread = set(ids)
-        while pending:
-            line = proc.stdout.readline()
-            if not line:
-                code = proc.poll()
+
+        # Fast path: serialize the first chunk up to _WRITE_CHUNK_BYTES. If the
+        # entire batch fits below the OS pipe buffer, write synchronously with
+        # zero thread overhead; otherwise stream chunks from a writer thread so
+        # reading and writing overlap and large batches can never pipe-deadlock.
+        first_parts: list[bytes] = []
+        first_ids: list[str] = []
+        first_bytes = 0
+        split_idx = 0
+        for idx, (rid, row) in enumerate(zip(ids, rows)):
+            line = _dump_line_bytes(row)
+            if first_parts and first_bytes + len(line) > _WRITE_CHUNK_BYTES:
+                break
+            first_parts.append(line)
+            first_ids.append(rid)
+            first_bytes += len(line)
+            split_idx = idx + 1
+            if first_bytes > _WRITE_CHUNK_BYTES:
+                break
+
+        expected = set(ids)
+        writer_errors: list[BaseException] = []
+        stop_writing: threading.Event | None = None
+        writer: threading.Thread | None = None
+
+        if split_idx == len(rows) and first_bytes <= _WRITE_CHUNK_BYTES:
+            try:
+                self._write_bytes(b"".join(first_parts))
+            except (BrokenPipeError, OSError) as exc:
                 self.close()
                 raise LeanerError(
-                    f"Leaner exited (status {code}) with {len(pending)} verdict(s) outstanding, "
-                    f"which breaks its one-result-per-request guarantee; it is restarted on the "
-                    f"next call. First missing: {sorted(pending)[0]!r}"
-                )
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                self.close()
-                raise LeanerError(f"Leaner emitted a non-JSON line: {line[:200]}") from exc
-            if not isinstance(obj, dict):
-                continue
-            rid = str(obj.get("id"))
-            if rid not in pending:
-                # A verdict for a request of an earlier, abandoned batch, or a
-                # duplicate; nothing here is waiting for it.
-                continue
-            pending.discard(rid)
-            self.verdicts += 1
-            yield obj
-        self.batches += 1
+                    "Leaner exited before the batch could be sent; it is restarted on the next call"
+                ) from exc
+            with self._unread_lock:
+                self._unread = set(ids)
+        else:
+            stop_writing = threading.Event()
+            with self._unread_lock:
+                self._unread = set()
+
+            def stream_writer() -> None:
+                try:
+                    # Send the already-serialized first chunk immediately so
+                    # workers begin elaborating while the rest serializes.
+                    if first_parts and not stop_writing.is_set():
+                        with self._unread_lock:
+                            self._unread.update(first_ids)
+                        with self._write_lock:
+                            proc.stdin.write(b"".join(first_parts))
+                            proc.stdin.flush()
+
+                    chunk_parts: list[bytes] = []
+                    chunk_ids: list[str] = []
+                    chunk_bytes = 0
+                    for idx in range(split_idx, len(rows)):
+                        if stop_writing.is_set():
+                            break
+                        line = _dump_line_bytes(rows[idx])
+                        rid = ids[idx]
+                        if chunk_parts and chunk_bytes + len(line) > _WRITE_CHUNK_BYTES:
+                            with self._unread_lock:
+                                self._unread.update(chunk_ids)
+                            with self._write_lock:
+                                proc.stdin.write(b"".join(chunk_parts))
+                                proc.stdin.flush()
+                            chunk_parts.clear()
+                            chunk_ids.clear()
+                            chunk_bytes = 0
+                            if stop_writing.is_set():
+                                break
+                        chunk_parts.append(line)
+                        chunk_ids.append(rid)
+                        chunk_bytes += len(line)
+
+                    if chunk_parts and not stop_writing.is_set():
+                        with self._unread_lock:
+                            self._unread.update(chunk_ids)
+                        with self._write_lock:
+                            proc.stdin.write(b"".join(chunk_parts))
+                            proc.stdin.flush()
+                except (BrokenPipeError, OSError, ValueError) as exc:
+                    writer_errors.append(exc)
+
+            writer = threading.Thread(target=stream_writer, daemon=True)
+            self._writer_stop = stop_writing
+            self._writer_thread = writer
+            writer.start()
+
+        yielded = 0
+        try:
+            while expected:
+                raw_line = self._readline_bytes(proc)
+                if not raw_line:
+                    code = proc.poll()
+                    if code is None:
+                        try:
+                            code = proc.wait(timeout=0.1)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    self.close()
+                    if writer_errors and yielded == 0 and code is None:
+                        raise LeanerError(
+                            "Leaner exited before the batch could be sent; it is restarted on the next call"
+                        ) from writer_errors[0]
+                    raise LeanerError(
+                        f"Leaner exited (status {code}) with {len(expected)} verdict(s) outstanding, "
+                        f"which breaks its one-result-per-request guarantee; it is restarted on the "
+                        f"next call. First missing: {sorted(expected)[0]!r}"
+                    )
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    preview = raw_line[:200].decode("utf-8", errors="replace")
+                    self.close()
+                    raise LeanerError(f"Leaner emitted a non-JSON line: {preview}") from exc
+                if not isinstance(obj, dict):
+                    continue
+                rid = str(obj.get("id"))
+                if rid not in expected:
+                    # A verdict for a request of an earlier, abandoned batch, or a
+                    # duplicate; nothing here is waiting for it.
+                    continue
+                expected.discard(rid)
+                with self._unread_lock:
+                    self._unread.discard(rid)
+                self.verdicts += 1
+                yielded += 1
+                yield obj
+            if writer is not None:
+                writer.join(timeout=5)
+                if self._writer_thread is writer:
+                    self._writer_thread = None
+                    self._writer_stop = None
+            self.batches += 1
+        finally:
+            if stop_writing is not None and expected:
+                stop_writing.set()
 
     def check(self, requests: Iterable[RequestLike]) -> list[CheckResult]:
         """Check every fragment and return the verdicts in request order."""
@@ -494,7 +771,7 @@ class ResidentChecker:
         another thread while `check_unordered` is being consumed."""
         if not self.running:
             return
-        self._write(json.dumps({"op": "cancel", "id": str(id)}) + "\n")
+        self._write_bytes(_dump_line_bytes({"op": "cancel", "id": str(id)}))
 
     def warm_up(self, timeout_s: float = 600.0) -> float:
         """Start the engine and run one trivial check through it, so the first

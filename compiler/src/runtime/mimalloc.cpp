@@ -89,6 +89,25 @@ extern "C" void lean_mi_gmp_free(void * ptr, size_t) {
 static mi_decl_noinline lean_object * lean_alloc_small_object_slow(unsigned sz, bool inc_hb) {
     lean_runtime_tls * tls = lean_get_tls();
     if (inc_hb) tls->heartbeat++;
+#if LEAN_MI_FAST_PATH
+    mi_theap_t * theap = tls->mi_theap_default;
+    mi_page_t * page = theap->pages_free_direct[sz / sizeof(void *)];
+    if (mi_likely(page->free == nullptr && page->local_free != nullptr) &&
+        mi_likely(++theap->generic_count < 1000)) {
+        mi_block_t * block = page->local_free;
+        page->free = mi_block_next(page, block);
+        page->local_free = nullptr;
+        page->free_is_zero = false;
+        page->retire_expire = 0;
+        page->used++;
+        lean_object * o = (lean_object *)block;
+        o->m_rc = 0;
+        o->m_cs_sz = inc_hb ? sz : 0;
+        o->m_other = 0;
+        o->m_tag = 0;
+        return o;
+    }
+#endif
     void * mem = mi_theap_malloc_small(tls->mi_theap_default, sz);
     if (LEAN_UNLIKELY(mem == nullptr)) lean_internal_panic_out_of_memory();
     lean_object * o = (lean_object *)mem;
@@ -149,6 +168,33 @@ extern "C" LEAN_EXPORT LEAN_ATTR_MALLOC lean_object * lean_alloc_small_object_no
 }
 
 static mi_decl_noinline lean_object * lean_alloc_object_slow(size_t sz) {
+#if LEAN_MI_FAST_PATH
+    if (sz <= MI_SMALL_SIZE_MAX) {
+        lean_runtime_tls * tls = lean_get_tls();
+        mi_theap_t * theap = tls->mi_theap_default;
+        mi_page_t * page = theap->pages_free_direct[_mi_wsize_from_size(sz)];
+        if (mi_likely(page->free == nullptr && page->local_free != nullptr) &&
+            mi_likely(++theap->generic_count < 1000)) {
+            mi_block_t * block = page->local_free;
+            page->free = mi_block_next(page, block);
+            page->local_free = nullptr;
+            page->free_is_zero = false;
+            page->retire_expire = 0;
+            page->used++;
+            lean_object * o = (lean_object *)block;
+            o->m_rc = 0;
+            o->m_cs_sz = 0;
+            o->m_other = 0;
+            o->m_tag = 0;
+            return o;
+        }
+        void * mem = mi_theap_malloc_small(theap, sz);
+        if (LEAN_UNLIKELY(mem == nullptr)) lean_internal_panic_out_of_memory();
+        lean_object * o = (lean_object *)mem;
+        o->m_cs_sz = 0;
+        return o;
+    }
+#endif
     void * r = mi_malloc(sz);
     if (LEAN_UNLIKELY(r == nullptr)) lean_internal_panic_out_of_memory();
     lean_object * o = (lean_object *)r;
@@ -329,17 +375,50 @@ static inline void dec_child(lean_object * c, lean_object * & next_o, uintptr_t 
 }
 
 namespace {
-struct mi_free_batch {
-    mi_threadid_t tid;
 #if LEAN_MI_FAST_PATH
+static mi_decl_noinline void lean_mi_free_slow(mi_page_t * p, void * ptr, mi_threadid_t xtid) {
+    if (xtid <= MI_PAGE_FLAG_MASK) {
+        mi_free_generic_local(p, ptr);
+    } else if ((xtid & MI_PAGE_FLAG_MASK) == 0) {
+        mi_free_block_mt(p, (mi_block_t *)ptr, false, true);
+    } else {
+        mi_free_generic_mt(p, ptr, true);
+    }
+}
+
+static mi_decl_noinline void lean_mi_page_retire_check(mi_page_t * p) {
+    if (p->retire_expire == 0) {
+        _mi_page_retire(p);
+    }
+}
+
+static inline void lean_mi_free_one(void * ptr, bool is_small, mi_threadid_t tid) {
+    mi_page_t * p = lean_mi_page_of(ptr, is_small);
+    const mi_threadid_t xtid = (tid ^ mi_page_xthread_id(p));
+    if (mi_likely(xtid == 0)) {
+        mi_block_t * b = (mi_block_t *)ptr;
+        mi_block_set_next(p, b, p->local_free);
+        p->local_free = b;
+#if defined(__clang__) && defined(__aarch64__)
+        if (mi_unlikely(p->used-- == 1))
+#else
+        if (mi_unlikely(--p->used == 0))
+#endif
+        {
+            lean_mi_page_retire_check(p);
+        }
+    } else {
+        lean_mi_free_slow(p, ptr, xtid);
+    }
+}
+
+struct mi_free_batch_slot {
     mi_page_t *  page = nullptr;
     mi_block_t * head = nullptr;
     mi_block_t * tail = nullptr;
     uint32_t     count = 0;
 
-    explicit mi_free_batch(mi_threadid_t t) : tid(t) {}
-
-    inline void flush() {
+    LEAN_ALWAYS_INLINE void flush() {
         mi_page_t * p = page;
         if (p != nullptr) {
             mi_block_set_next(p, tail, p->local_free);
@@ -349,106 +428,190 @@ struct mi_free_batch {
             page = nullptr;
             count = 0;
             if (mi_unlikely(new_used == 0)) {
-                if (p->retire_expire == 0) {
-                    _mi_page_retire(p);
-                }
+                lean_mi_page_retire_check(p);
             }
         }
     }
+};
 
-    mi_decl_noinline void free_other_page(mi_page_t * p, void * ptr) {
+struct mi_free_batch {
+    mi_threadid_t tid;
+    mi_free_batch_slot s0;
+    mi_free_batch_slot s1;
+
+    explicit mi_free_batch(mi_threadid_t t) : tid(t) {}
+
+    LEAN_ALWAYS_INLINE void flush() {
+        s0.flush();
+        s1.flush();
+    }
+
+    LEAN_ALWAYS_INLINE void seed(void * ptr, bool is_small) {
+        mi_page_t * p = lean_mi_page_of(ptr, is_small);
         const mi_threadid_t xtid = (tid ^ mi_page_xthread_id(p));
         if (mi_likely(xtid == 0)) {
-            flush();
             mi_block_t * b = (mi_block_t *)ptr;
-            page = p;
-            head = b;
-            tail = b;
-            count = 1;
-        } else if (xtid <= MI_PAGE_FLAG_MASK) {
-            mi_free_generic_local(p, ptr);
-        } else if ((xtid & MI_PAGE_FLAG_MASK) == 0) {
-            mi_free_block_mt(p, (mi_block_t *)ptr, false, true);
+            s0.page = p;
+            s0.head = b;
+            s0.tail = b;
+            s0.count = 1;
         } else {
-            mi_free_generic_mt(p, ptr, true);
+            lean_mi_free_slow(p, ptr, xtid);
         }
     }
 
-    inline void free_ptr(void * ptr, bool is_small) {
+    LEAN_ALWAYS_INLINE void free_ptr(void * ptr, bool is_small) {
         mi_page_t * p = lean_mi_page_of(ptr, is_small);
-        if (mi_likely(p == page)) {
+        if (mi_likely(p == s0.page)) {
             mi_block_t * b = (mi_block_t *)ptr;
-            mi_block_set_next(p, b, head);
-            head = b;
-            count++;
+            mi_block_set_next(p, b, s0.head);
+            s0.head = b;
+            s0.count++;
+        } else if (p == s1.page) {
+            mi_block_t * b = (mi_block_t *)ptr;
+            mi_block_set_next(p, b, s1.head);
+            s1.head = b;
+            s1.count++;
         } else {
-            free_other_page(p, ptr);
+            const mi_threadid_t xtid = (tid ^ mi_page_xthread_id(p));
+            if (mi_likely(xtid == 0)) {
+                s1.flush();
+                s1 = s0;
+                mi_block_t * b = (mi_block_t *)ptr;
+                s0.page = p;
+                s0.head = b;
+                s0.tail = b;
+                s0.count = 1;
+            } else {
+                lean_mi_free_slow(p, ptr, xtid);
+            }
         }
     }
+};
 #else
+static inline void lean_mi_free_one(void * ptr, bool is_small, mi_threadid_t) {
+    mi_page_t * p = lean_mi_page_of(ptr, is_small);
+    mi_free_ex(ptr, nullptr, p, true);
+}
+
+struct mi_free_batch {
+    mi_threadid_t tid;
     explicit mi_free_batch(mi_threadid_t t) : tid(t) {}
     inline void flush() {}
+    inline void seed(void * ptr, bool is_small) {
+        mi_page_t * p = lean_mi_page_of(ptr, is_small);
+        mi_free_ex(ptr, nullptr, p, true);
+    }
     inline void free_ptr(void * ptr, bool is_small) {
         mi_page_t * p = lean_mi_page_of(ptr, is_small);
         mi_free_ex(ptr, nullptr, p, true);
     }
-#endif
 };
+#endif
 
-static mi_decl_noinline void lean_del_core_other(
+static mi_decl_noinline void lean_del_core_rare(
     lean_object * o, uint8_t tag, bool is_small,
-    lean_object * & next_o, uintptr_t & todo, mi_free_batch & batch)
+    lean_object * & next_o, uintptr_t & todo, mi_threadid_t tid)
 {
     switch (tag) {
-    case LeanClosure: {
-        lean_object ** it  = lean_closure_arg_cptr(o);
-        lean_object ** end = it + lean_closure_num_fixed(o);
-        for (; it != end; ++it) dec_child(*it, next_o, todo);
-        batch.free_ptr(o, lean_closure_byte_size(o) <= MI_SMALL_SIZE_MAX);
-        break;
-    }
-    case LeanArray: {
-        lean_object ** it  = lean_array_cptr(o);
-        lean_object ** end = it + lean_array_size(o);
-        for (; it != end; ++it) dec_child(*it, next_o, todo);
-        batch.free_ptr(o, lean_array_byte_size(o) <= MI_SMALL_SIZE_MAX);
-        break;
-    }
-    case LeanScalarArray:
-        batch.free_ptr(o, lean_sarray_byte_size(o) <= MI_SMALL_SIZE_MAX);
-        break;
-    case LeanString:
-        batch.free_ptr(o, lean_string_byte_size(o) <= MI_SMALL_SIZE_MAX);
-        break;
     case LeanMPZ:
-        batch.flush();
         lean_del_mpz_body(o);
-        batch.free_ptr(o, is_small);
+        lean_mi_free_one(o, is_small, tid);
         break;
     case LeanThunk:
         if (lean_object * c = lean_to_thunk(o)->m_closure) dec_child(c, next_o, todo);
         if (lean_object * v = lean_to_thunk(o)->m_value) dec_child(v, next_o, todo);
-        batch.free_ptr(o, is_small);
+        lean_mi_free_one(o, is_small, tid);
         break;
     case LeanRef:
         if (lean_object * v = lean_to_ref(o)->m_value) dec_child(v, next_o, todo);
-        batch.free_ptr(o, is_small);
+        lean_mi_free_one(o, is_small, tid);
         break;
     case LeanTask:
-        batch.flush();
         lean_deactivate_task(lean_to_task(o));
         break;
     case LeanPromise:
-        batch.flush();
         lean_deactivate_promise(lean_to_promise(o));
         break;
     case LeanExternal:
-        batch.flush();
         lean_to_external(o)->m_class->m_finalize(lean_to_external(o)->m_data);
-        batch.free_ptr(o, is_small);
+        lean_mi_free_one(o, is_small, tid);
         break;
     default:
         lean_unreachable();
+    }
+}
+
+static mi_decl_noinline void lean_dec_ref_cascade(
+    lean_object * first_o, bool first_small, lean_object * o, uintptr_t todo)
+{
+    mi_free_batch batch(_mi_prim_thread_id());
+    if (first_o != nullptr) {
+        batch.seed(first_o, first_small);
+    }
+    bool is_small = lean_cs_sz_is_small(o);
+    while (true) {
+        lean_object * next_o = nullptr;
+        uint8_t tag = lean_ptr_tag(o);
+        lean_object ** it = nullptr;
+        lean_object ** end = nullptr;
+        bool free_small = is_small;
+        if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
+            unsigned n = lean_ctor_num_objs(o);
+            if (n > 0) {
+                it  = lean_ctor_obj_cptr(o);
+                end = it + n;
+            }
+        } else if (tag == LeanArray) {
+            free_small = lean_array_byte_size(o) <= MI_SMALL_SIZE_MAX;
+            size_t n = lean_array_size(o);
+            if (n > 0) {
+                it  = lean_array_cptr(o);
+                end = it + n;
+            }
+        } else if (tag == LeanClosure) {
+            free_small = lean_closure_byte_size(o) <= MI_SMALL_SIZE_MAX;
+            unsigned n = lean_closure_num_fixed(o);
+            if (n > 0) {
+                it  = lean_closure_arg_cptr(o);
+                end = it + n;
+            }
+        } else if (tag == LeanString) {
+            free_small = lean_string_byte_size(o) <= MI_SMALL_SIZE_MAX;
+        } else if (tag == LeanScalarArray) {
+            free_small = lean_sarray_byte_size(o) <= MI_SMALL_SIZE_MAX;
+        } else {
+            batch.flush();
+            lean_object * cold_next = next_o;
+            uintptr_t cold_todo = todo;
+            lean_del_core_rare(o, tag, is_small, cold_next, cold_todo, batch.tid);
+            next_o = cold_next;
+            todo = cold_todo;
+            goto advance;
+        }
+        for (; it != end; ++it) dec_child(*it, next_o, todo);
+        batch.free_ptr(o, free_small);
+    advance:
+        if (next_o != nullptr) {
+            o = next_o;
+            is_small = lean_cs_sz_is_small(o);
+            continue;
+        }
+        if (todo == 0) {
+            batch.flush();
+            return;
+        }
+        pop_todo(todo, o, is_small);
+    }
+}
+
+static mi_decl_noinline void lean_dec_ref_cold_rare_root(lean_object * o, uint8_t tag) {
+    bool is_small = lean_cs_sz_is_small(o);
+    lean_object * next_o = nullptr;
+    uintptr_t todo = 0;
+    lean_del_core_rare(o, tag, is_small, next_o, todo, _mi_prim_thread_id());
+    if (next_o != nullptr) {
+        lean_dec_ref_cascade(nullptr, false, next_o, todo);
     }
 }
 } // namespace
@@ -463,29 +626,53 @@ extern "C" LEAN_EXPORT void lean_dec_ref_cold(lean_object * o) {
         if (std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(o), 1, std::memory_order_acq_rel) != -1)
             return;
     }
-    mi_free_batch batch(_mi_prim_thread_id());
-    uintptr_t todo = 0;
-    bool is_small = lean_cs_sz_is_small(o);
-    while (true) {
-        lean_object * next_o = nullptr;
-        uint8_t tag = lean_ptr_tag(o);
-        if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
-            lean_object ** it  = lean_ctor_obj_cptr(o);
-            lean_object ** end = it + lean_ctor_num_objs(o);
-            for (; it != end; ++it) dec_child(*it, next_o, todo);
-            batch.free_ptr(o, is_small);
-        } else {
-            lean_del_core_other(o, tag, is_small, next_o, todo, batch);
-        }
-        if (next_o != nullptr) {
-            o = next_o;
-            is_small = lean_cs_sz_is_small(o);
-            continue;
-        }
-        if (todo == 0) {
-            batch.flush();
+    uint8_t tag = lean_ptr_tag(o);
+    lean_object ** it;
+    lean_object ** end;
+    bool is_small;
+    if (LEAN_LIKELY(tag <= LeanMaxCtorTag)) {
+        is_small = lean_cs_sz_is_small(o);
+        unsigned n = lean_ctor_num_objs(o);
+        if (n == 0) {
+            lean_mi_free_one(o, is_small, _mi_prim_thread_id());
             return;
         }
-        pop_todo(todo, o, is_small);
+        it  = lean_ctor_obj_cptr(o);
+        end = it + n;
+    } else if (tag == LeanArray) {
+        is_small = lean_array_byte_size(o) <= MI_SMALL_SIZE_MAX;
+        size_t n = lean_array_size(o);
+        if (n == 0) {
+            lean_mi_free_one(o, is_small, _mi_prim_thread_id());
+            return;
+        }
+        it  = lean_array_cptr(o);
+        end = it + n;
+    } else if (tag == LeanClosure) {
+        is_small = lean_closure_byte_size(o) <= MI_SMALL_SIZE_MAX;
+        unsigned n = lean_closure_num_fixed(o);
+        if (n == 0) {
+            lean_mi_free_one(o, is_small, _mi_prim_thread_id());
+            return;
+        }
+        it  = lean_closure_arg_cptr(o);
+        end = it + n;
+    } else if (tag == LeanString) {
+        lean_mi_free_one(o, lean_string_byte_size(o) <= MI_SMALL_SIZE_MAX, _mi_prim_thread_id());
+        return;
+    } else if (tag == LeanScalarArray) {
+        lean_mi_free_one(o, lean_sarray_byte_size(o) <= MI_SMALL_SIZE_MAX, _mi_prim_thread_id());
+        return;
+    } else {
+        lean_dec_ref_cold_rare_root(o, tag);
+        return;
     }
+    lean_object * next_o = nullptr;
+    uintptr_t todo = 0;
+    for (; it != end; ++it) dec_child(*it, next_o, todo);
+    if (next_o == nullptr) {
+        lean_mi_free_one(o, is_small, _mi_prim_thread_id());
+        return;
+    }
+    lean_dec_ref_cascade(o, is_small, next_o, todo);
 }

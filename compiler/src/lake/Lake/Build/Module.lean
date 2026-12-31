@@ -405,11 +405,17 @@ def Package.discriminant (self : Package) :=
 /-- The modules that another module of the builds in this process imports, and so waits for. -/
 private builtin_initialize importedModules : IO.Ref NameSet ← IO.mkRef {}
 
+/-- Frequency of each leading non-`Init` import seen across module headers in the current build,
+used by auto-prefix discovery to detect shared prefixes beyond `Mathlib`. -/
+private builtin_initialize firstImportCounts : IO.Ref (NameMap Nat) ← IO.mkRef {}
+
 set_option linter.unusedVariables.funArgs false in
 def fetchImportInfo
   (fileName : String) (pkgName modName : Name) (header : ModuleHeader)
   (allowNonModules : Bool := false)
 : FetchM (Job ModuleImportInfo) := do
+  if let some firstImp := header.imports.find? (·.module != `Init) then
+    firstImportCounts.modify fun m => m.insert firstImp.module ((m.find? firstImp.module |>.getD 0) + 1)
   let nonModule := !header.isModule
   let info := ModuleImportInfo.nil modName
   let impArtsJob : Job ModuleImportInfo := .pure info
@@ -734,32 +740,90 @@ private def legacyImportDelta (shared : SharedImportArts) (presetup : ModulePreS
         if let some child := imp.module? then rest.push child else rest
   return some delta
 
-/-- Insert new keys in the same lexical order as Json.compress. Offsets point to
-the comma preceding each encoded field, including the first, in a shared string. -/
-private def SharedImportArts.encode? (shared : SharedImportArts)
-    (delta : NameMap ImportArtifacts) : Option String := Id.run do
+/-- Binary search for the first offset entry whose key is `>= key` starting at `lo`. -/
+private def findOffsetIdx (offsets : Array (String × String.Pos.Raw)) (key : String)
+    (lo : Nat) : Nat := Id.run do
+  let mut l := lo
+  let mut r := offsets.size
+  while l < r do
+    let mid := (l + r) / 2
+    if offsets[mid]!.1 < key then
+      l := mid + 1
+    else
+      r := mid
+  return l
+
+/-- Validate delta keys (disjoint from `shared.offsets`) and plan streaming insertions in
+lexical order using binary search over `shared.offsets`. -/
+private def SharedImportArts.planStream? (shared : SharedImportArts)
+    (delta : NameMap ImportArtifacts) : Option (Array (String.Pos.Raw × String × Json)) := Id.run do
   let .obj extra := toJson delta | return none
-  let mut out := ""
-  let mut start : String.Pos.Raw := 0
+  let mut ops : Array (String.Pos.Raw × String × Json) := Array.emptyWithCapacity extra.size
   let mut i := 0
   for (key, value) in extra do
-    while (shared.offsets[i]?).any (fun field => field.1 < key) do i := i + 1
+    i := findOffsetIdx shared.offsets key i
     let next := shared.offsets[i]?
     if next.any (fun field => field.1 == key) then return none
     let stop := next.map (·.2) |>.getD shared.fields.rawEndPos
-    out := out ++ String.Pos.Raw.extract shared.fields start stop
-    out := out ++ "," ++ (Json.str key).compress ++ ":" ++ value.compress
-    start := stop
-  out := out ++ String.Pos.Raw.extract shared.fields start shared.fields.rawEndPos
-  return some ("{" ++ (out.drop 1).toString ++ "}")
+    ops := ops.push (stop, key, value)
+  return some ops
 
-private def encodeModuleSetup (setup : ModuleSetup) (imports : String) : String := Id.run do
+/-- Stream `importArts` JSON directly to `h` without concatenating intermediate copies of
+`shared.fields`, producing output byte-for-byte identical to `(toJson arts).compress`. -/
+private def SharedImportArts.writeImportArts (shared : SharedImportArts)
+    (ops : Array (String.Pos.Raw × String × Json)) (h : IO.FS.Handle) : IO Unit := do
+  h.putStr "{"
+  let mut start : String.Pos.Raw := 0
+  let mut first := true
+  let writeSlice (a b : String.Pos.Raw) (isFirst : Bool) : IO Bool := do
+    if a == b then return isFirst
+    if isFirst then
+      let a' : String.Pos.Raw := ⟨a.byteIdx + 1⟩
+      if a' < b then
+        h.putStr (String.Pos.Raw.extract shared.fields a' b)
+        return false
+      return isFirst
+    else
+      h.putStr (String.Pos.Raw.extract shared.fields a b)
+      return false
+  for (stop, key, value) in ops do
+    first ← writeSlice start stop first
+    if !first then h.putStr ","
+    h.putStr (Json.str key).compress
+    h.putStr ":"
+    h.putStr value.compress
+    first := false
+    start := stop
+  discard <| writeSlice start shared.fields.rawEndPos first
+  h.putStr "}"
+
+private def writeEncodedModuleSetup (setup : ModuleSetup)
+    (writeImports : IO.FS.Handle → IO Unit) (h : IO.FS.Handle) : IO Unit := do
   let .obj fields := toJson {setup with importArts := {}} | unreachable!
-  let mut out := "{"
+  h.putStr "{"
+  let mut first := true
   for (key, value) in fields do
-    if out != "{" then out := out.push ','
-    out := out ++ (Json.str key).compress ++ ":" ++ (if key == "importArts" then imports else value.compress)
-  return out.push '}'
+    if !first then h.putStr ","
+    first := false
+    h.putStr (Json.str key).compress
+    h.putStr ":"
+    if key == "importArts" then
+      writeImports h
+    else
+      h.putStr value.compress
+  h.putStr "}"
+
+/-- Cache of `(shared.fields, digestHex)` per shared root module name so we hash an 800 KB
+closure once per build instead of once per compiled file. -/
+private builtin_initialize sharedDigestCache : IO.Ref (NameMap (String × String)) ← IO.mkRef {}
+
+private def getSharedFieldsDigest (rootName : Name) (fields : String) : IO String := do
+  if let some (cachedFields, digest) := (← sharedDigestCache.get).find? rootName then
+    if unsafe ptrEq cachedFields fields then
+      return digest
+  let digest := (Hash.ofString fields).hex
+  sharedDigestCache.modify (·.insert rootName (fields, digest))
+  return digest
 
 /-- Connection to the worker broker owned by this specific Lake build. -/
 public structure ResidentBuildSession where
@@ -775,6 +839,8 @@ private abbrev residentKey : BuildKey := .packageFacet .anonymous Package.reside
 /-- Seed the current build's store before any targets are scheduled. It is not inherited by
 independent runs in this process or by compilers and nested Lake subprocesses. -/
 public def withResidentBuildSession (session : ResidentBuildSession) (build : FetchM α) : FetchM α := do
+  firstImportCounts.set {}
+  sharedDigestCache.set {}
   let job : Job (BuildData residentKey) := by
     simpa [residentKey, BuildData] using Job.pure session
   modifyThe BuildStore (·.insert residentKey job)
@@ -786,38 +852,107 @@ private def getResidentBuildSession? : FetchM (Option ResidentBuildSession) := d
   return some (← job.await)
 
 /-- The import of `group` that importing `imp` right after `Init` leads to before anything else: `imp`
-itself, or the first import after `Init` of the legacy workspace module it names, and so on. A file
-that starts with such an import gets the modules of `group` right after those of `Init`, in the
-order in which importing `group` itself brings them: the prefix a resident compiler shares. -/
-private def leankerPrefixImport? (group : Name) (imp : ModuleImport) : FetchM (Option ModuleImport) := do
+itself, or the first import after `Init` of the workspace module it names, and so on. For
+`module`-system intermediates (`allowModuleChain`), both edges must be `public` (non-`meta`,
+non-`all`) so the imported visibility matches a direct `public import group`. -/
+private def leankerPrefixImport? (group : Name) (imp : ModuleImport)
+    (allowModuleChain : Bool := false) : FetchM (Option ModuleImport) := do
+  if imp.module == group then
+    if allowModuleChain || (imp.isExported && !imp.isMeta && !imp.importAll) then
+      return some imp
+    else
+      return none
   let mut imp := imp
   for _ in [:256] do
     if imp.isMeta || imp.importAll || !imp.isExported then return none
     if imp.module == group then return some imp
     let some mod := imp.module? | return none
     let input ← (← mod.input.fetch).await
-    if input.header.isModule then return none
+    if input.header.isModule && !allowModuleChain then return none
     let some next := input.imports.find? (·.module != `Init) | return none
     imp := next
   return none
 
+private def leankerPrefixHash? (nonModule : Bool) (imp : ModuleImport) : FetchM (Option Hash) := do
+  match (← findModules imp.module) with
+  | #[mod] =>
+    let exportInfo ← (← mod.exportInfo.fetch).await
+    return some (exportInfo.disambiguationHash nonModule imp.toImport)
+  | #[] =>
+    if imp.module?.isNone then
+      return some (← getLeanTrace).hash
+    else
+      return none
+  | _ => return none
+
+/-- Select the resident `(group, isPrefix, prefixImports)` for `presetup` under `resident`.
+When `resident.group == ""` (auto-prefix mode), prefers `Mathlib` if reachable, otherwise shares
+any leading non-`Init` import seen on ≥2 modules in the build. -/
+private def resolveResidentMatch (presetup : ModulePreSetup) (resident : ResidentBuildSession)
+    : FetchM (Option (String × Bool × Array ModuleImport)) := do
+  let imports := presetup.directImports.filter (·.module != `Init)
+  let nonModule := !presetup.isModule
+  let hasLocalInit := presetup.directImports.any (fun i => i.module == `Init && i.module?.isSome)
+  if resident.group.isEmpty then
+    let some firstImp := imports[0]? | return none
+    if hasLocalInit then return none
+    if nonModule && imports.any (fun i => i.isMeta || i.importAll || !i.isExported) then
+      return none
+    if let some matched ← leankerPrefixImport? `Mathlib firstImp (allowModuleChain := presetup.isModule) then
+      return some ("Mathlib", true, #[matched])
+    let cnt := (← firstImportCounts.get).find? firstImp.module |>.getD 0
+    if cnt ≥ 2 then
+      if (← leankerPrefixHash? nonModule firstImp).isSome then
+        return some (firstImp.module.toString, true, #[firstImp])
+    return none
+  else if resident.isPrefix then
+    let some firstImp := imports[0]? | return none
+    if hasLocalInit then return none
+    if nonModule && imports.any (fun i => i.isMeta || i.importAll || !i.isExported) then
+      return none
+    let groupMods := (resident.group.split ',').map (·.toString.toName) |>.toArray
+    if groupMods.isEmpty then return none
+    if groupMods.size == 1 then
+      let some matched ← leankerPrefixImport? groupMods[0]! firstImp (allowModuleChain := presetup.isModule)
+        | return none
+      return some (resident.group, true, #[matched])
+    else
+      if imports.size < groupMods.size then return none
+      let leading := imports.extract 0 groupMods.size
+      if leading.map (·.module) != groupMods then return none
+      return some (resident.group, true, leading)
+  else
+    let groupMods := (resident.group.split ',').map (·.toString.toName) |>.toArray
+    if imports.map (·.module) != groupMods then return none
+    return some (resident.group, false, presetup.directImports)
+
 private def sharedModuleSetup? (mod : Module) (presetup : ModulePreSetup)
-    (resident? : Option ResidentBuildSession)
-    : FetchM (Option (ModuleSetup × String)) := do
+    (match? : Option (String × Bool × Array ModuleImport))
+    : FetchM (Option (ModuleSetup × (IO.FS.Handle → IO Unit) × Option String)) := do
   if presetup.isModule || presetup.directImports.any (fun imp => imp.module == `Init && imp.module?.isSome) then
     return none
-  let some resident := resident? | return none
-  let group := resident.group
-  let some first := presetup.directImports.find? (·.module != `Init) | return none
-  let some first ← (if resident.isPrefix then leankerPrefixImport? group.toName first
-    else pure (if first.module == group.toName then some first else none)) | return none
-  let #[root] := (← findModules first.module) | return none
+  let some (group, isPrefix, matched) := match? | return none
+  let firstName? : Option Name :=
+    if isPrefix then matched[0]?.map (·.module)
+    else
+      let parts := (group.split ',').toArray
+      if parts.size == 1 then some parts[0]!.toString.toName else none
+  let some rootName := firstName? | return none
+  let #[root] := (← findModules rootName) | return none
   let some shared ← (← (root.facetCore Module.leankerPrivateImportClosureFacet).fetch).await | return none
   let some delta ← legacyImportDelta shared presetup | return none
-  let some encoded := shared.encode? delta | return none
+  let some ops := shared.planStream? delta | return none
   let arts := delta.foldl (init := shared.arts) fun (map : NameMap ImportArtifacts) k v => map.insert k v
   let setup := moduleSetupWithArts mod presetup arts
-  return some (setup, encodeModuleSetup setup encoded)
+  let writer := writeEncodedModuleSetup setup (shared.writeImportArts ops)
+  let digest ← getSharedFieldsDigest root.name shared.fields
+  let deltaJson := (Json.mkObj [
+    ("digest", toJson digest),
+    ("setup", toJson {setup with importArts := {}}),
+    ("delta", toJson delta)
+  ]).compress
+  let deltaHint? := if deltaJson.utf8ByteSize ≤ 32768 then some deltaJson else none
+  return some (setup, writer, deltaHint?)
 
 /-- Recursively compute the contents of a `setup.json` for the module. -/
 def Module.recFetchSetup (mod : Module) : FetchM (Job ModuleSetup) := ensureJob do
@@ -1139,26 +1274,26 @@ def Module.recBuildLtar (self : Module) : FetchM (Job FilePath) := do
 public def Module.ltarFacetConfig : ModuleFacetConfig ltarFacet :=
   mkFacetJobConfig recBuildLtar
 
-private def leankerPrefixHash? (imp : ModuleImport) : FetchM (Option Hash) := do
-  let #[mod] := (← findModules imp.module) | return none
-  let exportInfo ← (← mod.exportInfo.fetch).await
-  return some (exportInfo.disambiguationHash true imp.toImport)
-
 def Module.buildLean
   (mod : Module) (presetup : ModulePreSetup)
 : JobM ModuleOutputArtifacts := do buildAction (← getTrace) mod.traceFile do
   let args := mod.weakLeanArgs ++ mod.leanArgs
   let relSrcFile := relPathFrom mod.pkg.dir presetup.srcFile
   let resident? ← getResidentBuildSession?
-  let (setup, encoded?) ← do
-    if let some (setup, json) ← sharedModuleSetup? mod presetup resident? then pure (setup, some json)
-    else pure (← mkModuleSetup mod presetup, none)
+  let match? ← match resident? with
+    | some resident => resolveResidentMatch presetup resident
+    | none => pure none
+  let (setup, setupWriter?, deltaHint?) ← do
+    if let some (setup, writer, delta?) ← sharedModuleSetup? mod presetup match? then
+      pure (setup, some writer, delta?)
+    else
+      pure (← mkModuleSetup mod presetup, none, none)
   let arts := mod.mkArtifacts presetup.srcFile presetup.isModule
   mod.clearOutputArtifacts
   let lean ← getLean
   let (compiler, compilerArgs) ← do
     let some resident := resident? | pure (lean, args)
-    let imports := presetup.directImports.filter (·.module != `Init)
+    let some (resolvedGroup, resolvedIsPrefix, matchedImports) := match? | pure (lean, args)
     let supportedArgs := match args.toList with
       | [] => true
       | [arg] => ((arg.dropPrefix? "--tstack=").bind (·.toString.toNat?)).any fun kb =>
@@ -1170,34 +1305,29 @@ def Module.buildLean
       setup.options.values.contains `trace.profiler.output
     let true := supportedArgs && !profiling && setup.plugins.isEmpty && setup.dynlibs.isEmpty
       | pure (lean, args)
+    let nonModule := !presetup.isModule
     let keys? : Option (Hash × Array ModuleImport) ← do
-      if resident.isPrefix then
-        let some imp := imports[0]? | pure none
-        if presetup.isModule ||
-            presetup.directImports.any (fun i => i.module == `Init && i.module?.isSome) ||
-            imports.any (fun i => i.isMeta || i.importAll || !i.isExported) then
-          pure none
-        else
-          -- The key is the group's, however the file comes to import it first: files that reach
-          -- it through other modules compile in the same resident parent as those that name it.
-          let some imp ← leankerPrefixImport? resident.group.toName imp | pure none
-          let throughPrefix := presetup.directImports.takeWhile (·.module == `Init) |>.push imp
-          let hash? ← leankerPrefixHash? imp
-          pure <| hash?.map fun h => (h, throughPrefix)
+      if resolvedIsPrefix then
+        let throughPrefix := presetup.directImports.takeWhile (·.module == `Init) ++ matchedImports
+        let mut combined : Option Hash := none
+        for imp in matchedImports do
+          let some h ← leankerPrefixHash? nonModule imp | do combined := none; break
+          combined := some (match combined with | none => h | some prev => prev.mix h)
+        pure <| combined.map fun h => (h, throughPrefix)
       else
-        let group := (resident.group.split ',').map (·.toString.toName) |>.toArray
-        if imports.map (·.module) != group then
-          pure none
-        else
-          -- An exact worker reuses the entire header and its transitive dependency trace.
-          let deps? := presetup.trace.inputs.find? (·.caption == "deps")
-          pure <| deps?.map fun d => (d.hash, presetup.directImports)
+        -- An exact worker reuses the entire header and its transitive dependency trace.
+        let deps? := presetup.trace.inputs.find? (·.caption == "deps")
+        pure <| deps?.map fun d => (d.hash, presetup.directImports)
     let some (deps, header) := keys? | pure (lean, args)
     let config := (toJson (header.map (·.toImport), setup.options, setup.isModule, setup.package?)).compress
     let socket ← resident.getSocket
-    pure (resident.client, #["--socket", socket, lean.toString, deps.hex,
-      (Hash.ofString config).hex] ++ args)
-  compileLeanModuleWithSetupJson presetup.srcFile relSrcFile setup mod.setupFile encoded? arts compilerArgs
+    let mut rArgs := #["--socket", socket, lean.toString, deps.hex, (Hash.ofString config).hex,
+      "--resident-group", resolvedGroup,
+      if resolvedIsPrefix then "--resident-prefix" else "--resident-exact"]
+    if let some deltaJson := deltaHint? then
+      rArgs := rArgs ++ #["--resident-delta", deltaJson]
+    pure (resident.client, rArgs ++ args)
+  compileLeanModuleWithSetupWriter presetup.srcFile relSrcFile setup mod.setupFile setupWriter? arts compilerArgs
     (← getLeanPath) compiler (← getLeanir)
   mod.clearOutputHashes
   mod.computeArtifacts setup.isModule

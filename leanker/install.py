@@ -73,16 +73,24 @@ def main():
         copy_sdk(stage, package)
         helpers = package / installed_helpers
         helpers.mkdir(parents=True, exist_ok=True)
-        for name in ("broker.py", "client"):
-            (helpers / name).unlink(missing_ok=True)
-            shutil.copy2(resident / name, helpers / name)
+        (helpers / "broker.py").unlink(missing_ok=True)
+        shutil.copy2(resident / "broker.py", helpers / "broker.py")
         for obsolete in ("leanker", "leanker-worker"):
             (package / "bin" / obsolete).unlink(missing_ok=True)
         worker = helpers / "worker"
-        verify = runpy.run_path(str(resident / "build-worker.py"))["verify_worker"]
+        client = helpers / "client"
+        worker_mod = runpy.run_path(str(resident / "build-worker.py"))
+        verify = worker_mod["verify_worker"]
+        build_client = worker_mod["build_client"]
         if args.worker:
             worker.unlink(missing_ok=True)
             shutil.copy2(args.worker, worker)
+            sibling_client = args.worker.resolve().parent / "client"
+            if sibling_client.is_file() and os.access(sibling_client, os.X_OK):
+                client.unlink(missing_ok=True)
+                shutil.copy2(sibling_client, client)
+            else:
+                build_client(client, src=resident)
         else:
             subprocess.run([sys.executable, resident / "build-worker.py", "--stage", stage,
                             "--output", worker], check=True)

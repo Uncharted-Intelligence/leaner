@@ -14,6 +14,8 @@ import Lean.Server.FileWorker
 import Lean.Compiler.LCNF.EmitC
 import Init.System.Platform
 import Lean.Compiler.Options
+import Lean.Linter.PersistentLintLog
+import Lean.Util.ProfilerServer
 import Std.Async.Process
 
 /-  Lean companion to  `shell.cpp` -/
@@ -474,8 +476,142 @@ where
 @[extern "lean_turbo_main"]
 private opaque turboMain (args : List String) (opts : Options) (forwarded : Array String) : IO UInt32
 
-@[export lean_shell_main]
-def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
+private partial def collectCommandLintsShell (t : Language.SnapshotTree) (cmdStx? : Option Syntax)
+    (acc : Array (Option Syntax × MessageLog)) : Array (Option Syntax × MessageLog) :=
+  let acc := acc.push (cmdStx?, t.element.diagnostics.msgLog)
+  t.children.foldl (init := acc) fun acc child =>
+    collectCommandLintsShell child.get (child.stx? <|> cmdStx?) acc
+
+private def writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
+  let pid ← Std.IO.Process.getId
+  let tempName := name.addExtension s!"tmp{pid.toUInt64}"
+  try
+    IO.FS.withFile tempName .write fun h => do
+      f h
+      h.flush
+    IO.FS.rename tempName name
+  catch e =>
+    if ← tempName.pathExists then
+      IO.FS.removeFile tempName
+    throw e
+
+/-- Runs elaboration and overlaps independent `.olean`, `.ilean`, and `.c` emission across worker
+threads when `!hasErrors && !profiling`. All spawned emission tasks are awaited before any
+exception is rethrown, and all outputs are written atomically. -/
+private def runFrontendAndEmit
+    (input : String) (opts : Options) (fileName : String) (mainModuleName : Name)
+    (trustLevel : UInt32) (oleanFileName? ileanFileName? cFileName? bcFileName? : Option System.FilePath)
+    (jsonOutput : Bool) (errorOnKinds : Array Name) (printStats : Bool)
+    (setup? : Option ModuleSetup) : IO (Option Environment) := do
+  let startTime := (← IO.monoNanosNow).toFloat / 1000000000
+  let inputCtx := Parser.mkInputContext input fileName
+  let opts := Lean.internal.cmdlineSnapshots.setIfNotSet opts true
+  let opts := Elab.async.setIfNotSet opts true
+  let ctx := { inputCtx with }
+  let setup stx := do
+    if let some setup := setup? then
+      liftM <| setup.dynlibs.forM Lean.loadDynlib
+      return .ok {
+        trustLevel
+        package? := setup.package?
+        mainModuleName := setup.name
+        isModule := strictOr setup.isModule stx.isModule
+        imports := setup.imports?.getD stx.imports
+        plugins := setup.plugins
+        importArts := setup.importArts
+        opts := opts.mergeBy (fun _ _ hOpt => hOpt) setup.options.toOptions
+      }
+    else
+      return .ok {
+        imports := stx.imports
+        isModule := stx.isModule
+        mainModuleName, opts, trustLevel, plugins := #[]
+      }
+  let snap ← Language.Lean.process setup none ctx
+  let snaps := Language.toSnapshotTree snap
+  let severityOverrides := errorOnKinds.foldl (·.insert · .error) {}
+  let hasErrors ← snaps.runAndReport opts jsonOutput severityOverrides
+  let some cmdState := Language.Lean.waitForFinalCmdState? snap
+    | return none
+  let mut env := cmdState.env
+  let finalOpts := cmdState.scopes[0]!.opts
+  for task in cmdState.codeQualityEntryTasks do
+    env := Lean.Linter.codeQualityLogExt.modifyState env fun entries => entries ++ task.get
+  if printStats then
+    env.displayStats
+  if hasErrors then
+    return none
+  let profiling := profiler.get opts || profiler.get finalOpts ||
+    trace.profiler.get opts || trace.profiler.get finalOpts ||
+    trace.profiler.serve.get finalOpts ||
+    (trace.profiler.output.get? opts).isSome || (trace.profiler.output.get? finalOpts).isSome
+  let emitOLean (env : Environment) (oleanFileName : System.FilePath) : IO Unit := do
+    profileitIO ".olean serialization" finalOpts do
+      let commandLints := collectCommandLintsShell snaps none #[]
+      let env ← Linter.recordLints inputCtx.fileMap env commandLints
+      writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOpts) env oleanFileName
+  let emitILean (ileanFileName : System.FilePath) : IO Unit := do
+    let trees := snaps.getAll.flatMap (match ·.infoTree? with | some t => #[t] | _ => #[])
+    let references := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := false)
+    let (moduleRefs, decls) ← references.toLspModuleRefs
+    let ilean := {
+      module        := mainModuleName
+      directImports := Server.collectImports ⟨snap.stx⟩
+      references    := moduleRefs
+      decls
+      : Lean.Server.Ilean
+    }
+    writeFileAtomically ileanFileName fun h =>
+      h.write (Json.compress (toJson ilean)).toUTF8
+  let emitCFile (env : Environment) (cFileName : System.FilePath) : IO Unit := do
+    writeFileAtomically cFileName fun out => do
+      profileitIO "C code generation" opts do
+        let data ← Compiler.LCNF.emitC mainModuleName
+          |>.toIO' { fileName, fileMap := default } { env }
+        out.write data.toUTF8
+  if profiling then
+    if let some oleanFileName := oleanFileName? then
+      emitOLean env oleanFileName
+    if let some ileanFileName := ileanFileName? then
+      emitILean ileanFileName
+    if let some out := trace.profiler.output.get? opts then
+      let traceStates := snaps.getAll.map (·.traces)
+      let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
+      IO.FS.writeFile ⟨out⟩ <| Json.compress <| toJson profile
+    else if trace.profiler.serve.get finalOpts then
+      let traceStates := snaps.getAll.map (·.traces)
+      let profile ← Firefox.Profile.export mainModuleName.toString startTime traceStates opts
+      Firefox.Profile.serve <| Json.compress <| toJson profile
+    if let some c := cFileName? then
+      emitCFile env c
+  else
+    let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+    if let some oleanFileName := oleanFileName? then
+      tasks := tasks.push (← IO.asTask (emitOLean env oleanFileName))
+    if let some ileanFileName := ileanFileName? then
+      tasks := tasks.push (← IO.asTask (emitILean ileanFileName))
+    let mut firstErr? : Option IO.Error := none
+    if let some c := cFileName? then
+      try
+        emitCFile env c
+      catch e =>
+        firstErr? := some e
+    for t in tasks do
+      match ← IO.wait t with
+      | .ok () => pure ()
+      | .error e =>
+        if firstErr?.isNone then firstErr? := some e
+    if let some e := firstErr? then
+      throw e
+  if let some bc := bcFileName? then
+    initLLVM
+    profileitIO "LLVM code generation" opts do
+      emitLLVM env mainModuleName bc
+  Runtime.forget snaps
+  return some env
+
+private def shellMainCore (args : List String) (opts : ShellOptions)
+    (preloadedSetup? : Option ModuleSetup) : IO UInt32 := do
   let opts := { opts with leanOpts := opts.leanOpts.mergeBy (fun _ _ v => v) (Internal.getOptionOverrides ()) }
   if opts.printPrefix then
     IO.println (← getBuildDir)
@@ -549,7 +685,9 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
       pure (contents.sliceFrom endLinePos).copy
     else
       pure contents
-  let setup? ← opts.setupFileName?.mapM ModuleSetup.load
+  let setup? ← match preloadedSetup? with
+    | some s => pure (some s)
+    | none => opts.setupFileName?.mapM ModuleSetup.load
   let mainModuleName ←
     if let some setup := setup? then
       pure setup.name
@@ -561,25 +699,40 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
           throw e
     else
       pure `_stdin
-  let env? ← Elab.runFrontend contents opts.leanOpts fileName mainModuleName
-    opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.jsonOutput opts.errorOnKinds
-    #[] opts.printStats setup?
-    (incrSaveFileName? := opts.incrSaveFileName?)
-    (incrLoadFileName? := opts.incrLoadFileName?)
-    (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
-  if let some env := env? then
-    if opts.run then
-      return ← runMain env opts.leanOpts args
-    if let some c := opts.cFileName? then
-      writeFileAtomically c fun out => do
-        profileitIO "C code generation" opts.leanOpts do
-          let data ← Compiler.LCNF.emitC mainModuleName
-            |>.toIO' { fileName, fileMap := default } { env }
-          out.write data.toUTF8
-    if let some bc := opts.bcFileName? then
-      initLLVM
-      profileitIO "LLVM code generation" opts.leanOpts do
-        emitLLVM env mainModuleName bc
+  let numOutputs :=
+    (if opts.oleanFileName?.isSome then 1 else 0) +
+    (if opts.ileanFileName?.isSome then 1 else 0) +
+    (if opts.cFileName?.isSome then 1 else 0)
+  let useOverlap := !opts.run &&
+    opts.incrSaveFileName?.isNone &&
+    opts.incrLoadFileName?.isNone &&
+    opts.incrHeaderSaveFileName?.isNone &&
+    Internal.isMultiThread () && opts.numThreads > 1 && numOutputs ≥ 2
+  let env? ← if useOverlap then
+    runFrontendAndEmit contents opts.leanOpts fileName mainModuleName
+      opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.cFileName? opts.bcFileName?
+      opts.jsonOutput opts.errorOnKinds opts.printStats setup?
+  else do
+    let env? ← Elab.runFrontend contents opts.leanOpts fileName mainModuleName
+      opts.trustLevel opts.oleanFileName? opts.ileanFileName? opts.jsonOutput opts.errorOnKinds
+      #[] opts.printStats setup?
+      (incrSaveFileName? := opts.incrSaveFileName?)
+      (incrLoadFileName? := opts.incrLoadFileName?)
+      (incrHeaderSaveFileName? := opts.incrHeaderSaveFileName?)
+    if let some env := env? then
+      if opts.run then
+        return ← runMain env opts.leanOpts args
+      if let some c := opts.cFileName? then
+        writeFileAtomically c fun out => do
+          profileitIO "C code generation" opts.leanOpts do
+            let data ← Compiler.LCNF.emitC mainModuleName
+              |>.toIO' { fileName, fileMap := default } { env }
+            out.write data.toUTF8
+      if let some bc := opts.bcFileName? then
+        initLLVM
+        profileitIO "LLVM code generation" opts.leanOpts do
+          emitLLVM env mainModuleName bc
+    pure env?
   displayCumulativeProfilingTimes
   if Internal.hasAddressSanitizer () then
     return if env?.isSome then 0 else 1
@@ -587,16 +740,7 @@ def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 := do
     -- When not using the address/leak sanitizer, we interrupt execution without garbage collecting.
     -- This is useful when profiling improvements to Lean startup time.
     IO.Process.exit <| if env?.isSome then 0 else 1
-where
-  writeFileAtomically (name : FilePath) (f : IO.FS.Handle → IO Unit) : IO Unit := do
-    let pid ← Std.IO.Process.getId
-    let tempName := name.addExtension s!"tmp{pid.toUInt64}"
-    try
-      IO.FS.withFile tempName .write fun h => do
-        f h
-        h.flush
-      IO.FS.rename tempName name
-    catch e =>
-      if ← tempName.pathExists then
-        IO.FS.removeFile tempName
-      throw e
+
+@[export lean_shell_main]
+def shellMain (args : List String) (opts : ShellOptions) : IO UInt32 :=
+  shellMainCore args opts none

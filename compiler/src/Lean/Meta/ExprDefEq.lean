@@ -378,10 +378,11 @@ private def isDefEqArgsFirstPass
     let a₁ := args₁[i]!
     let a₂ := args₂[i]!
     -- Identical non-instImplicit arguments always succeed without assigning mvars or pending synth.
-    -- For instImplicit arguments, keep closed guard so `trySynthPending` still runs on mvar/fvar terms.
+    -- For instImplicit arguments, `getStuckMVar?` returns `none` for bare `.fvar`s and closed
+    -- mvar/fvar-free terms, so identical pairs need neither `trySynthPending` nor `isExprDefEqAux`.
     if !hasTrace then
       if info.binderInfo.isInstImplicit then
-        if (unsafe ptrEq a₁ a₂) && !a₁.hasMVar && !a₁.hasFVar then
+        if ((unsafe ptrEq a₁ a₂) || a₁ == a₂) && ((!a₁.hasMVar && !a₁.hasFVar) || a₁.isFVar) then
           continue
       else if (unsafe ptrEq a₁ a₂) || a₁ == a₂ then
         continue
@@ -433,10 +434,20 @@ transparency is higher.
   else
     withReader (fun ctx => { ctx with keyedConfig := ctx.keyedConfig.withExactInstancesConfig }) x
 
+private def allArgsIdenticalFast (args₁ args₂ : Array Expr) : Bool := Id.run do
+  for h : i in *...args₁.size do
+    let a₁ := args₁[i]
+    let a₂ := args₂[i]!
+    unless (unsafe ptrEq a₁ a₂) && ((!a₁.hasMVar && !a₁.hasFVar) || a₁.isFVar) do
+      return false
+  return true
+
 private partial def isDefEqArgs (f : Expr) (args₁ args₂ : Array Expr) : MetaM Bool := do
   unless args₁.size == args₂.size do return false
-  let finfo ← getFunInfoNArgs f args₁.size
   let opts ← getOptions
+  if !opts.hasTrace && allArgsIdenticalFast args₁ args₂ then
+    return true
+  let finfo ← getFunInfoNArgs f args₁.size
   let hotOpts ← getHotMetaOptsIfChecked opts
   let respectTransparency := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 2)) != 0 else backward.isDefEq.respectTransparency.get opts
   let implicitBump := if hotOpts != 0 then (hotOpts &&& ((1 : UInt64) <<< 3)) != 0 else backward.isDefEq.implicitBump.get opts
@@ -2433,6 +2444,7 @@ where
   On failure, the caller is responsible for invoking `isDefEqAppFallback`.
 -/
 private def isDefEqApp (t s : Expr) : MetaM Bool := do
+  unless t.getAppNumArgs == s.getAppNumArgs do return false
   let tFn := t.getAppFn
   let sFn := s.getAppFn
   if tFn.isConst && sFn.isConst && tFn.constName! == sFn.constName! then
@@ -2667,7 +2679,11 @@ private def cacheResult (keyInfo : DefEqCacheKeyInfo) (result : Bool) : MetaM Un
     Otherwise, the key is invalid after the assignment is "backtracked".
     See issue #1870 for an example.
     -/
-    let key ← mkDefEqCacheKey (← instantiateMVars key.lhs) (← instantiateMVars key.rhs)
+    let lhs ← instantiateMVars key.lhs
+    let rhs ← instantiateMVars key.rhs
+    -- `isDefEqQuick` settles `lhs == rhs` before consulting `defEqTrans`, so storing `(x, x) -> true` is dead.
+    if result && (sameAdmissionObject lhs rhs || lhs == rhs) then return
+    let key ← mkDefEqCacheKey lhs rhs
     modifyDefEqTransientCache fun c => c.insert key result
 
 /-- 0 observes the comparison, 1 skips the shared cache, 2 tries its full key and guards. -/
@@ -2682,6 +2698,31 @@ private structure SharedDefEqSlot where
   shard : IO.Ref (Nat × PersistentHashMap SharedDefEqKey Bool)
   key : SharedDefEqKey
 
+private def defEqPrintPart : Nat → Expr → UInt64
+  | 0, _ => 7
+  | fuel + 1, e =>
+    if !e.hasFVar then hash e
+    else match e with
+      | .fvar _ => 7
+      | .mvar _ => 11
+      | .const c _ => mixHash 19 (hash c)
+      | .app f a => mixHash (defEqPrintPart fuel f) (defEqPrintPart fuel a)
+      | .forallE _ d b _ => mixHash 23 (mixHash (defEqPrintPart fuel d) (defEqPrintPart fuel b))
+      | .lam _ d b _ => mixHash 29 (mixHash (defEqPrintPart fuel d) (defEqPrintPart fuel b))
+      | .proj s i b => mixHash 31 (mixHash (hash s) (mixHash (hash i) (defEqPrintPart fuel b)))
+      | .sort u => mixHash 37 (hash u)
+      | .mdata _ b => defEqPrintPart fuel b
+      | _ => 7
+
+/-- Commutative, FVar-renaming-invariant structural print of `(t, s)` for O(1) miss rejection before
+building `SharedDefEqSlot`. Equal normalized `SharedDefEqKey`s always have equal prints. -/
+private def defEqPrint (t s : Expr) : UInt64 :=
+  let a := defEqPrintPart 4 t
+  let b := defEqPrintPart 4 s
+  if a <= b then mixHash a b else mixHash b a
+
+private builtin_initialize defEqPrintsRef : IO.Ref (Std.HashSet UInt64) ← IO.mkRef {}
+
 /--
 The slot of a closed problem in the run's scope, when every free variable of its sides has a
 shareable declaration. The sides must be of some depth: a shallow problem is settled at once, for
@@ -2693,26 +2734,42 @@ private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   if t.approxDepth < 4 && s.approxDepth < 4 then return none
   let some scope ← sharedScope? | return none
   let localInsts ← getLocalInstances
-  -- One temporary application lets the traversals visit subterms shared by the
-  -- two sides once. Its children remain at the same binder depth.
-  let pair := mkApp t s
-  let seeds := localInsts.foldl (fun acc li => fvarsOf li.fvar acc) #[]
-  let some (baseSupport, baseDecls) ← sharedSupportIn? scope.env seeds | return none
-  let extra := (fvarsOf pair #[]).filter (!baseSupport.contains ·)
-  -- Most class comparisons mention only declarations already supporting the
-  -- local instances. Reuse that support independently of expression walk order.
-  let some (support, decls) ← if extra.isEmpty then pure (some (baseSupport, baseDecls))
-    else sharedSupportIn? scope.env (seeds ++ extra)
-    | return none
-  unless constantsIn scope.env pair do
-    return none
-  let fvars := support.map mkFVar
-  let abstracted := pair.abstract fvars
-  let lhs := abstracted.appFn!
-  let rhs := abstracted.appArg!
-  let (lhs, rhs) := if Expr.quickLt lhs rhs then (lhs, rhs) else (rhs, lhs)
-  let localInsts := localInsts.map fun li =>
-    (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
+  let some base ← sharedLocalInstsSupportIn? scope.env localInsts | return none
+  let tHasFVar := t.hasFVar
+  let sHasFVar := s.hasFVar
+  let (lhs, rhs, localInsts, decls) ←
+    if !tHasFVar && !sHasFVar then
+      unless constantsIn scope.env t && constantsIn scope.env s do
+        return none
+      let (lhs, rhs) := if Expr.quickLt t s then (t, s) else (s, t)
+      pure (lhs, rhs, base.localInsts, base.decls)
+    else
+      let pair := if tHasFVar && sHasFVar then mkApp t s else if tHasFVar then t else s
+      unless constantsIn scope.env t && constantsIn scope.env s do
+        return none
+      let extra := (fvarsOf pair #[]).filter (!base.support.contains ·)
+      let (fvars, localInsts, decls) ←
+        if extra.isEmpty then
+          pure (base.fvars, base.localInsts, base.decls)
+        else
+          let some (support, decls) ← sharedSupportIn? scope.env (base.seeds ++ extra)
+            | return none
+          let fvars := support.map mkFVar
+          let localInsts := localInsts.map fun li =>
+            (li.className, (support.findIdx? (· == li.fvar.fvarId!)).getD 0)
+          pure (fvars, localInsts, decls)
+      let (lhs, rhs) :=
+        if fvars.isEmpty then
+          (t, s)
+        else if tHasFVar && sHasFVar then
+          let abstracted := pair.abstract fvars
+          (abstracted.appFn!, abstracted.appArg!)
+        else if tHasFVar then
+          (t.abstract fvars, s)
+        else
+          (t, s.abstract fvars)
+      let (lhs, rhs) := if Expr.quickLt lhs rhs then (lhs, rhs) else (rhs, lhs)
+      pure (lhs, rhs, localInsts, decls)
   let ctx ← read
   let options ← sharedCacheOptions (← getOptions)
   let key : SharedDefEqKey := {
@@ -2722,8 +2779,10 @@ private def sharedDefEqSlot? (t s : Expr) : MetaM (Option SharedDefEqSlot) := do
   let some shard := scope.defEqShards[(hash key).toNat % scope.defEqShards.size]? | return none
   return some { shard, key }
 
-private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option Bool) :=
-  return (← slot.shard.get).2.find? slot.key
+private def SharedDefEqSlot.find? (slot : SharedDefEqSlot) : BaseIO (Option Bool) := do
+  let (size, c) ← slot.shard.get
+  if size == 0 then return none
+  return c.find? slot.key
 
 private def SharedDefEqSlot.store (slot : SharedDefEqSlot) (result : Bool) : BaseIO Unit :=
   slot.shard.modify fun (size, c) =>
@@ -2833,11 +2892,14 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
         return result
       let eligible := (k.kind matches .permanent) && (t.approxDepth >= 4 || s.approxDepth >= 4)
       let config := (← read).configKey
+      let workAdmission := (hotOpts &&& ((1 : UInt64) <<< 8)) != 0
       let advice ← if !eligible then pure 1
-        else if (hotOpts &&& ((1 : UInt64) <<< 8)) != 0 then
+        else if workAdmission then
           sharedDefEqAdmissionProbe t s config
         else pure 2
-      let shared? ← if advice == 2 then sharedDefEqSlot? t s else pure none
+      let print := if advice == 2 then defEqPrint t s else 0
+      let hasPrint ← if advice == 2 then pure ((← defEqPrintsRef.get).contains print) else pure false
+      let shared? ← if advice == 2 && hasPrint then sharedDefEqSlot? t s else pure none
       if let some slot := shared? then
         if let some result ← slot.find? then
           trace[Meta.isDefEq.cache] "shared {result} for {t} =?= {s}"
@@ -2848,27 +2910,43 @@ partial def isExprDefEqAuxImpl (t : Expr) (s : Expr) : MetaM Bool := withIncRecD
         if ← key.find t s then
           cacheResult k false
           return false
-      -- A first observation may build its key afterward only when mutable key inputs stayed fixed.
-      let before? ← if advice == 0 then pure (some ((← getMCtx), (← getEnv))) else pure none
-      let start ← if advice == 0 || failureKey?.isSome then IO.getNumHeartbeats else pure 0
+      -- A first observation (or a print-filtered `advice == 2` miss) builds its key afterward
+      -- only when mutable key inputs stayed fixed and (under work admission) the check was costly.
+      let needPostKey := advice == 0 || (advice == 2 && shared?.isNone)
+      let before? ← if needPostKey then pure (some ((← getMCtx), (← getEnv))) else pure none
+      let needWork := advice == 0 || (advice == 2 && shared?.isNone && workAdmission) || failureKey?.isSome
+      let start ← if needWork then IO.getNumHeartbeats else pure 0
       let result ← isExprDefEqExpensive t s tChanged sChanged
-      let work ← if advice == 0 || failureKey?.isSome then pure ((← IO.getNumHeartbeats) - start) else pure 0
+      let work ← if needWork then pure ((← IO.getNumHeartbeats) - start) else pure 0
       if let some key := failureKey? then
         unless result do key.note t s numPostponed work (minWork := 2048)
       if numPostponed == (← getNumPostponed) then
         trace[Meta.isDefEq.cache] "cache {result} for {t} =?= {s}"
         cacheResult k result
-        let shared? ← if advice == 0 then do
-          if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
-            match before? with
-            | some (mctx, env) =>
-              if sameAdmissionObject mctx (← getMCtx) && sameAdmissionObject env (← getEnv) then
-                sharedDefEqSlot? t s
-              else pure none
-            | none => pure none
-          else pure none
-        else pure shared?
-        if let some slot := shared? then slot.store result
+        let shared? ←
+          if advice == 0 then do
+            if ← sharedDefEqAdmissionNote t s config work.toUInt64 then
+              match before? with
+              | some (mctx, env) =>
+                if sameAdmissionObject mctx (← getMCtx) && sameAdmissionObject env (← getEnv) then
+                  sharedDefEqSlot? t s
+                else pure none
+              | none => pure none
+            else pure none
+          else if advice == 2 && shared?.isNone then do
+            if !workAdmission || work >= 1024 then
+              match before? with
+              | some (mctx, env) =>
+                if sameAdmissionObject mctx (← getMCtx) && sameAdmissionObject env (← getEnv) then
+                  sharedDefEqSlot? t s
+                else pure none
+              | none => pure none
+            else pure none
+          else pure shared?
+        if let some slot := shared? then
+          slot.store result
+          let p := if advice == 2 then print else defEqPrint t s
+          defEqPrintsRef.modify fun ps => if ps.size < 1048576 then ps.insert p else ps
       return result
 
 builtin_initialize
