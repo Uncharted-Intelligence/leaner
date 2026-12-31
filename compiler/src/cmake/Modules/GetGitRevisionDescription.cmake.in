@@ -37,8 +37,9 @@ if(HEAD_CONTENTS MATCHES "ref")
     endif()
   endif()
 else()
-  # detached HEAD
-  configure_file("@GIT_DIR@/HEAD" "@GIT_DATA@/head-ref" COPYONLY)
+  # detached HEAD: the commit is in the HEAD file read above, which in a git worktree is the worktree's own; the
+  # common git directory's HEAD is the main checkout's (Leaner: B672)
+  configure_file("@HEAD_FILE@" "@GIT_DATA@/head-ref" COPYONLY)
 endif()
 
 if(NOT HEAD_HASH)

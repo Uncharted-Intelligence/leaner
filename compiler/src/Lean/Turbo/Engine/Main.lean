@@ -104,6 +104,13 @@ structure Config where
       "pick a default from `--jobs`"; `some 0` means none at all. Kept an
       `Option` because `--spares 0` and an absent flag have to differ. -/
   spares     : Option Nat := none
+  /-- The memory a pool worker may add to what it held when it began, in MiB (`privateBytes`), past which it ends once
+      it has answered and a spare takes its place, so that its caches start again empty: a worker that checks thousands
+      of distinct statements keeps their trusted contexts and candidate snapshots, about 3.5 GB at their bound of 4,096
+      statements, and twelve such workers took a 64 GB Mac down (B804). `none` means half the machine's memory shared
+      among `--jobs` workers or its hardware threads, whichever are more, at least 1,024 (`workerMemoryBudgetMb`);
+      `some 0` means no budget. -/
+  workerMemoryMb : Option Nat := none
   /-- Pin each worker to its own CPU, fastest cores first. -/
   pin        : Bool := true
   /-- Requests a pool lane hands its worker before the first is answered. A
@@ -184,6 +191,9 @@ structure Config where
   headerFile : Option String := none
   /-- Set at run time: the pool's pipe (`ownerPipe`), by which its workers end when it is gone. -/
   owner : UInt32 := 0xFFFFFFFF
+  /-- `--owner PIPE`, from `leaner check` to a pool it runs: its pipe (`ownerPipe`), by which the pool ends, its workers
+      with it, when `leaner` is gone. -/
+  ownedBy : UInt32 := 0xFFFFFFFF
   /-- Set at run time: the pool reaps its workers' subtrees, so a worker exits without waiting for
   the workers it forked (`spawnWorkers`); 100 ms of teardown chained up the fork tree otherwise. -/
   orphansReaped : Bool := false
@@ -227,14 +237,12 @@ structure Config where
       request is its `header` (pool, fork, inline) or the tactic server's `init`.
       Off by default, so verification and evaluation keep matching real Lean. -/
   strict   : Bool := false
-  /-- Where workers' FIFOs (pool), per-request files (fork) and tactic probes go.
-      Empty means a directory of this process's own, made in the system's
-      temporary directory for this user alone and removed at exit. A directory
-      shared between processes is unsafe: pool
-      mode names its FIFOs `w<i>.req` and `w<i>.res` and replaces whatever is
-      there, so two pools starting together cross-wire their workers, and each
-      can receive verdicts the other's workers computed, under the other's
-      imports and options. -/
+  /-- Where this process makes the directory of its own that workers' FIFOs (pool), per-request files (fork) and
+      tactic probes go to, removed at exit, and when SIGTERM, SIGINT or SIGHUP ends the run (B601): empty means the system's temporary directory, where it is made for this
+      user alone; with `--scratch DIR`, it is made inside DIR. DIR itself was the process's directory before, and
+      processes given the same DIR replaced each other's FIFOs `w<i>.req` and `w<i>.res`: two pools starting together
+      cross-wired their workers, each receiving verdicts the other's workers computed, under the other's imports and
+      options (B545). -/
   scratch    : String := ""
 
 /-- Parse a `Nat`-valued flag.
@@ -263,11 +271,11 @@ private def modeArg : String → Except String Mode
 /-- Flags that take a value, so a trailing one can say "missing value" rather
 than "unknown argument". -/
 private def valueFlags : List String :=
-  ["--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares",
+  ["--imports", "--jobs", "--mem-mb", "--timeout", "--scratch", "--spares", "--worker-memory-mb",
    "--window", "--export-terms", "--heartbeats", "--mode", "--tactic-lanes", "--native-tactics",
    "--export-delta", "--delta-base-id", "--export-statements", "--snapshot",
    "--save-snapshot", "--candidate-snapshots", "--header-cache", "--header-prefixes", "--deadline-ms",
-   "--block-helpers", "--header-file"]
+   "--block-helpers", "--header-file", "--owner"]
 
 /--
 Parse the batch engine's arguments, rejecting anything it does not understand.
@@ -289,9 +297,12 @@ def parseArgs (args : List String) : Except String Config := do
     | "--timeout" :: v :: t => c := { c with timeoutS := ← natArg "--timeout" v }; rest := t
     | "--scratch" :: v :: t => c := { c with scratch := v }; rest := t
     | "--spares" :: v :: t  => c := { c with spares := some (← natArg "--spares" v) }; rest := t
+    | "--worker-memory-mb" :: v :: t =>
+      c := { c with workerMemoryMb := some (← natArg "--worker-memory-mb" v) }; rest := t
     | "--no-axioms" :: t    => c := { c with axioms := false }; rest := t
     | "--auto-implicit" :: _ => throw "--auto-implicit is incompatible with trusted statement binding"
     | "--no-pin" :: t       => c := { c with pin := false }; rest := t
+    | "--owner" :: v :: t   => c := { c with ownedBy := (← natArg "--owner" v).toUInt32 }; rest := t
     | "--window" :: v :: t  => c := { c with window := some ((← natArg "--window" v).max 1) }; rest := t
     | "--kernel-bench" :: t => c := { c with kernelBench := true }; rest := t
     | "--export-terms" :: v :: t => c := { c with exportDir := some v }; rest := t
@@ -428,6 +439,10 @@ structure Req where
   cost : Nat := 0
   deriving Inhabited
 
+/-- What the slot of an answered streamed request holds once its text is let go: one value for every slot. An empty
+request made for each answer was kept, all its fields, for the stream's life (B558). -/
+def Req.released : Req := { id := "", cmd := "" }
+
 /-- A streamed `race`: alternatives for one statement checked at once on different workers; the
 first to pass (`ok` without `sorry`) wins, the rest are cancelled, and the client gets one verdict under the
 race's id. -/
@@ -447,7 +462,36 @@ structure RaceGroup where
   /-- An alternative was undecided: stopped by its deadline or a cancellation, or answered by the pool rather than
   checked. When none passes, the race is then undecided too, a timeout, not a conclusive failure (B289). -/
   undecided : Bool := false
+  /-- An alternative was answered other than as one that no worker took. When none was, the race's answer says
+  `checked: false`, as that of a request no worker took does (B898). -/
+  checked : Bool := false
   deriving Inhabited
+
+/-- What a race keeps once its verdict is given or it is cancelled: the verdicts of the alternatives still being
+checked change nothing, and a `cancel` of its id has nothing left to stop. One value for all such races, so that a
+stream keeps a slot for each race it was sent, not its alternatives and their verdicts (B558). -/
+def RaceGroup.settled : RaceGroup := { id := "", members := #[], pending := 0, cancelled := true }
+
+/-- The indices of the requests a pool has answered: every index below `low`, and those above it in `above`. A pool
+answers about in the order it is sent requests, so this holds about as many indices as are being checked, where a set
+of every answered index grew with each request of a stream for the pool's life (B558). -/
+structure AnsweredSet where
+  low : Nat := 0
+  above : PersistentHashSet Nat := {}
+
+def AnsweredSet.contains (s : AnsweredSet) (k : Nat) : Bool :=
+  k < s.low || s.above.contains k
+
+/-- `s` with request `k` answered. -/
+def AnsweredSet.insert (s : AnsweredSet) (k : Nat) : AnsweredSet := Id.run do
+  if k < s.low then return s
+  if k != s.low then return { s with above := s.above.insert k }
+  let mut low := k + 1
+  let mut above := s.above
+  while above.contains low do
+    above := above.erase low
+    low := low + 1
+  return { low, above }
 
 /-- A verdict line with its `id` replaced: a representative's verdict reported for a duplicate
 request under the duplicate's own id. -/
@@ -459,9 +503,10 @@ def withId (text id : String) : String :=
 /-- Streamed verdicts kept for repeats; the cache starts over when it is full. -/
 def streamCacheCapacity : Nat := 100000
 
-/-- What makes two streamed requests the same check: candidate, header, statement, target, file, and, for one
-the pool could not read, why. -/
-abbrev StreamKey := String × String × String × String × Option String × Option String
+/-- What makes two streamed requests the same check: candidate, header, statement, target, file, for one the pool
+could not read, why, and its own `deadline_ms`, as for a batch's repeats: a repeat with a shorter deadline was answered
+with the verdict of a check that took longer, `ok` where on its own it was stopped (B553). -/
+abbrev StreamKey := String × String × String × String × Option String × Option String × Option Nat
 
 /-- What the pool knows of streamed requests by content: the verdicts of answered ones, the index
 of the representative of each one being checked, and the repeats waiting on that verdict. The maps are
@@ -601,13 +646,18 @@ private def requestId (j : Json) (n : Nat) : String × Option String :=
   | .ok other => (other.compress, some "`id` must be a string")
 
 def parseReq (line : String) (n : Nat) (fromPool := false) : Req :=
-  -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`).
-  if let some why := oversizedJsonNumber? line then { id := s!"parse-error-{n}", cmd := "", unreadable := some why, raw := line } else
+  -- A number too large to read is refused before Lean's parser reads it (`Lean.Turbo.parseJson`). Not in a line of
+  -- the pool's own, which writes a request's numbers out in digits: a `deadline_ms` of 9,501 digits and `e1000` that
+  -- the pool read came to the worker in 10,501 digits, which it refused, answering for another id; the pool then ended
+  -- the worker and gave the request to the next, which ended the same way, until no worker was left (B632).
+  if let some why := (if fromPool then none else oversizedJsonNumber? line) then
+    { id := s!"parse-error-{n}", cmd := "", unreadable := some why, raw := line } else
   match Json.parse line with
   | .error e => { id := s!"parse-error-{n}", cmd := "", unreadable := some s!"not JSON: {e}", raw := line }
   | .ok j =>
     let (id, badId) := requestId j n
-    match (badId.map Except.error).getD (budgetField? j "deadline_ms") with
+    let bad? := badId <|> textFieldError? j ["cmd", "header", "statement", "target", "file"]
+    match (bad?.map Except.error).getD (budgetField? j "deadline_ms") with
     | .error e => { id, cmd := "", unreadable := some e, raw := line }
     | .ok deadlineMs =>
       { id, deadlineMs
@@ -678,11 +728,11 @@ def checkRequest (cfg : Config) (warm : Command.State) (r : Req) : IO CheckResul
     (exportPath := ← termFileFor cfg r.id) (deltaPath := dp) (statementPath := sp)
     (deltaBaseId := cfg.deltaBaseId.getD "") (header := r.header) (strict := cfg.strict)
 
-/-- An answer the engine gives a request itself, with `reason` as its error. `unchecked`: no worker checked the request,
-since the worker it was queued for died with no spare left, or no worker was left at all, so the answer says nothing of
-the proof; it says so with `"checked": false`, which no other answer has. Without it, these answers read as rejections,
-`ok: false` with neither `timeout` nor `canceled`, and `leaner check` reported a proof that `lean` accepts as wrong
-(review-c36 F1). -/
+/-- An answer the engine gives a request itself, with `reason` as its error. `unchecked`: no worker checked the request:
+no worker was left to take it, after the worker it was queued for had died with no spare left, or at all, so the answer
+says nothing of the proof; it says so with `"checked": false`, which no other answer has. Without it, these answers
+read as rejections, `ok: false` with neither `timeout` nor `canceled`, and `leaner check` reported a proof that `lean`
+accepts as wrong (review-c36 F1). -/
 def failJson (id reason : String) (canceled := false) (unchecked := false) : String :=
   (Json.mkObj ([
     ("id", .str id), ("ok", .bool false), ("ms", .num 0),
@@ -692,6 +742,19 @@ def failJson (id reason : String) (canceled := false) (unchecked := false) : Str
     ("declared_axiom", .bool false), ("canceled", .bool canceled), ("timeout", .bool false),
     ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)
   ] ++ (if unchecked then [("checked", .bool false)] else []))).compress
+
+/-- A race's answer when none of its `n` alternatives passed and none passed with `sorry`: `failures` says why each
+failed, `undecided`, which an alternative that was stopped or not checked makes, is its `timeout`, and `unchecked`
+says that no worker checked any. -/
+def raceFailedLine (id : String) (n : Nat) (failures : Array String) (undecided : Bool) (unchecked := false) :
+    String :=
+  (Json.mkObj ([("id", .str id), ("ok", .bool false), ("ms", .num 0),
+    ("alternative", .null), ("alternatives", .num n), ("used_sorry", .bool false),
+    ("errors", .arr (failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
+    ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
+    ("canceled", .bool false), ("timeout", .bool undecided),
+    ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]
+    ++ (if unchecked then [("checked", .bool false)] else []))).compress
 
 /-- The id an answer from a worker carries: every answer outside kernel mode is a JSON object with its request's. -/
 def answerId (text : String) : Option String :=
@@ -767,8 +830,13 @@ writer closes stays blocked, though nothing writes to the FIFO any more (a model
 once in 5,000 closes on a loaded Mac, and a `leaner check` waited on such a worker for 17 minutes). So once a
 second while it waits, the pool ends each request FIFO of its scratch directory again (`kickFifo`), which wakes
 such a worker and leaves every other as it is. A worker still running after `limitMs`, for example one waiting
-for a program a candidate started, ends with the pool (`endWith`). -/
-private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool := do
+for a program a candidate started, ends with the pool (`endWith`).
+
+`hadChildren`: this process had children when it started, which are not the pool's. A shell can run `lean` in the
+place of a process that has some: for an output with two targets (`lean --turbo … > FILE | tail`), zsh leaves it the
+child that copies the output, which ends only once `lean` has closed it. The pool waited for that child as for a
+worker: for ever at first, then for `limitMs` (B814). Now it waits for the processes it forked, and those they forked. -/
+private def waitWorkers (scratch : String) (hadChildren : Bool) (limitMs : Nat := 10000) : IO Bool := do
   let start ← IO.monoMsNow
   let mut kicked := start
   let mut pause : UInt32 := 1
@@ -779,6 +847,8 @@ private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool :=
     if pid != 0 then
       pause := 1
       continue
+    if hadChildren then
+      unless ← forksLeft do return true
     let now ← IO.monoMsNow
     if now - start ≥ limitMs then
       IO.eprintln s!"[leaner] WARNING: a worker was still running {now - start} ms after the batch; the pool ends without it"
@@ -795,7 +865,8 @@ private def waitWorkers (scratch : String) (limitMs : Nat := 10000) : IO Bool :=
 cache before the workers are forked, on `cfg.jobs` dedicated threads; every worker inherits the
 cache. Each worker would otherwise elaborate every statement it meets, and a statement with many
 hypotheses costs as much as its proof. The standard output here is the verdict stream, so what a header
-prints goes to the log, as it does in a worker. -/
+prints goes to the log, as it does in a worker. A header that changes the state the imported libraries keep leaves the
+workers to prepare the contexts themselves (`Lean.Turbo.dropPreparedIfLibraryChanged`, B472). -/
 def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config) : IO Unit := do
   let mut seen : Std.HashSet (String × String) := {}
   let mut distinct : Array Req := #[]
@@ -820,14 +891,61 @@ def warmTrustedContexts (warm : Command.State) (reqs : Array Req) (cfg : Config)
     Lean.Turbo.withCandidateStreams <| Lean.Turbo.prepareTrustedMany warm reqs cfg.strict
   for t in tasks do
     discard <| IO.wait t
+  if ← Lean.Turbo.dropPreparedIfLibraryChanged warm.env then
+    IO.eprintln "[leaner] a trusted header changed the state that the imported libraries keep, so the workers \
+      prepare the trusted contexts themselves"
+    return
   IO.eprintln s!"[leaner] prepared {distinct.size} trusted contexts on {lanes} threads in {(← IO.monoMsNow) - t0} ms"
+
+/-- Whether a task is still queued or running in this process (`liveTasks`) after a file or request has been
+answered: those of the file's own elaboration have ended by then, or end within a few milliseconds, so the count
+is given 100 ms to fall to 0. A task that the file's or request's code started and left running, such as an
+`IO.asTask` from an `#eval`, keeps it up: in `lean` it ends with the file's process, unrun or not (B520). So does
+what it left on libuv's event loop (`loopBusy`), such as a timer that a task waits for, which is not a task queued
+or running until it fires (B531). -/
+def tasksLeft : IO Bool := do
+  for _ in [0:100] do
+    if (← liveTasks) == 0 && !(← loopBusy) then return false
+    IO.sleep 1
+  return (← liveTasks) != 0 || (← loopBusy)
+
+/-- Why a worker ends once it has answered, for the memory it has added to the `baseBytes` it held when it began:
+more than `budgetMb` MiB (`privateBytes`, `Config.workerMemoryMb`, B804); `none` within it, or without a budget (`0`).
+What it held when it began is left out because on Linux it includes the pages it still shares with the process it was
+forked from. -/
+def overMemoryBudget? (budgetMb : Nat) (baseBytes : UInt64) : BaseIO (Option String) := do
+  if budgetMb == 0 then return none
+  let mb := ((← privateBytes).toNat - baseBytes.toNat) / 1048576
+  return if mb > budgetMb then some s!"it has grown by {mb} MB, over its memory budget of {budgetMb} MB" else none
+
+/-- The memory budget of a pool's workers in MiB (`Config.workerMemoryMb`): by default half the machine's memory
+shared among `--jobs` workers or its hardware threads, whichever are more, at least 1,024, and none where the machine's
+memory cannot be read. By the threads too, so that pools side by side, as `leaner check` runs them with a share of its
+`--jobs` each, keep to about half the machine's memory together. -/
+def workerMemoryBudgetMb (cfg : Config) : BaseIO Nat := do
+  if let some mb := cfg.workerMemoryMb then return mb
+  let machine := (← physicalBytes).toNat / 1048576
+  let threads := (System.Platform.Internal.getHardwareConcurrency ()).toNat
+  return if machine == 0 then 0 else max 1024 (machine / (2 * (max cfg.jobs threads).max 1))
+
+/-- Why a worker's answer says that the worker ends after it (`tasksLeft`, B154; `overMemoryBudget?`, B804), if it
+does. A message's own quotes are escaped in the answer, so the text is read only where the field's own text is found. -/
+def retiringReason? (resp : String) : Option String :=
+  if (resp.splitOn "\"retiring\":").length ≤ 1 then none else
+    (Json.parse resp.trimAscii.toString).toOption.bind fun j => (j.getObjValAs? String "retiring").toOption
 
 /-- The loop a forked worker runs: read a request, check it, write the result. A spare that is taken over
 first reads `#spawn JSON`: having run no task yet, it forks the next spare as safely as the parent
 forked it, answers `spawned PID` and only then takes requests; the child becomes the worker on those fifos.
-`#spawn` is read only before the first request: a line that comes after one is a request. -/
+Or it reads `#alive`, the pool's look at whether it still runs, and answers `alive` (B538).
+`#spawn` and `#alive` are read only before the first request: a line that comes after one is a request.
+
+A worker never returns: it ends the process. The child of a `#spawn` returns its fifos and its CPU instead, and
+`runWorker` runs this loop again on them. Leaving its parent's loop drops the parent's handles, which closes them:
+run inside that loop, each spare kept its parent's two, and those its parent kept, so that a pool that replaced its
+workers long enough forked a spare that could not open its fifos, and waited for it for ever (B890). -/
 partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
-    (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
+    (reqPath resPath : String) (cpu : Option UInt32) : IO (Option (String × String × Option UInt32)) := do
   if cfg.singleThreaded then setSingleThreaded true
   if let some c := cpu then
     try pinCpu c catch e =>
@@ -835,20 +953,38 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
   -- The parent cancels a check by signal, so it needs the pid: the first line on the result pipe.
   try installCancelHandler catch e =>
     IO.eprintln s!"[leaner] WARNING: a worker cannot be cancelled ({e})"
+  -- What the kernel built for a check that a deadline or a cancellation stops is freed after the answer (B399).
+  deferKernelFrees true
   endWith cfg.owner
+  -- A request's code can change the working directory and the environment variables, and `lean FILE` begins every
+  -- file with those it was started with: each request begins with those the worker began with (B462, B463).
+  keepCheckingState
   -- Open order must mirror the parent's, or both sides block on the FIFO.
   let hIn  ← IO.FS.Handle.mk reqPath IO.FS.Mode.read
   let hOut ← IO.FS.Handle.mk resPath IO.FS.Mode.write
   hOut.putStr s!"{← getPid}\n"
   hOut.flush
   if cfg.memLimitMb > 0 then
-    setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
+    setLimits (limitBytes cfg.memLimitMb) 0
   let mut served := false
+  -- A worker whose file or request left a task running ends once it has answered, so that the task cannot write in
+  -- what the next file or request reads (B520), and the pool takes a spare for it (B154). Not without spares, where
+  -- the pool could not replace it, nor in a single-threaded worker, which runs each task to its end at once.
+  let mayRetire := !cfg.singleThreaded && cfg.spares != some 0
+  -- A worker that has grown by more than its memory budget ends too once it has answered, single-threaded or not, so
+  -- that its caches start again empty in the spare that takes its place (B804).
+  let budgetMb ← workerMemoryBudgetMb cfg
+  let mayRetireForMemory := cfg.spares != some 0 && budgetMb != 0
+  let baseBytes ← if mayRetireForMemory then privateBytes else pure 0
   repeat
     let line ← hIn.getLine
     if line.isEmpty then break          -- parent closed the pipe: shut down
     let t := line.trimAscii.toString
     if t.isEmpty then continue
+    if !served && t == "#alive" then
+      hOut.putStr "alive\n"
+      hOut.flush
+      continue
     if let some rest := if served then none else t.dropPrefix? "#spawn " then
       let pid ← forkProcess
       if pid == 0 then
@@ -860,18 +996,19 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         let .ok index := j.getObjValAs? Nat "index" | exitNow 1
         let cpu := (j.getObjValAs? Nat "cpu").toOption.map (·.toUInt32)
         Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot index)
-        workerLoop cfg warm reqs rp sp cpu
+        return some (rp, sp, cpu)
       hOut.putStr s!"spawned {if pid == 0xFFFFFFFF then 0 else pid}\n"
       hOut.flush
       continue
     -- A search's index is built before the request's time limit starts. The limit is for the check: a worker
     -- killed in the build leaves it to the next one to begin again, and to be killed in.
-    if cfg.mode != .kernel && t.any (· == '?') then Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0).cmd
+    if cfg.mode != .kernel && t.any (· == '?') then
+      Lean.Turbo.ensureSearchIndexes warm.env (parseReq t 0 (fromPool := true)).cmd
     served := true
-    if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+    if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
     -- A kernel-mode verdict cannot say it was cancelled, so there a signal left from before is dropped.
     if cfg.mode == .kernel then cancelReset
-    let outLine ←
+    let (outLine, retire) ←
       if cfg.mode == .kernel then
         -- Kernel mode: the parent sends only an index. The whole input was read
         -- before the fork, so every worker already shares it copy-on-write --
@@ -883,7 +1020,7 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         -- Nothing in this path parses Lean syntax or runs the elaborator.
         let res ← try checkTerm warm.env raw (checkAxioms := cfg.axioms) (rl := cfg.strict)
                   catch e => pure { id := "?", ok := false, error := some e.toString : TermResult }
-        pure res.toJson.compress
+        pure (res.toJson.compress, false)
       else
         let req := parseReq t 0 (fromPool := true)
         setDeadlineMs (req.deadlineMs.getD cfg.deadlineMs)
@@ -892,7 +1029,23 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
         setDeadlineMs 0
         let answer := res.toJson req.id
         -- A stop that no signal of the pool's explains: the pool answers it as a stray's, and drops the field (B316).
-        pure (if res.canceled && (← cancelStray) then answer.setObjVal! "stray" (.bool true) else answer).compress
+        let answer := if res.canceled && (← cancelStray) then answer.setObjVal! "stray" (.bool true) else answer
+        -- The worker's word that it ends after this answer, which the pool drops too (B154), given only when a spare
+        -- can take its place: once crashes have used the spares up, it goes on with what the request left, as it
+        -- did before, and does not leave the requests after it to nobody (B532).
+        -- The alarm is disarmed first: the wait for what the request left is the pool's, not the check's, and a check
+        -- that ended within `--timeout` was killed in it, its verdict lost (B537).
+        if cfg.timeoutS > 0 && mayRetire then setLimits 0 0
+        let tasks ← if mayRetire then tasksLeft else pure false
+        let why? ← if tasks then pure (some "its request left a task running")
+          else if mayRetireForMemory then overMemoryBudget? budgetMb baseBytes
+          else pure none
+        let why? ← match why? with
+          | some why => pure (if (← sparesGet) != 0 then some why else none)
+          | none => pure none
+        match why? with
+        | some why => pure ((answer.setObjVal! "retiring" (.str why)).compress, true)
+        | none => pure (answer.compress, false)
     if cfg.timeoutS > 0 then setLimits 0 0   -- disarm before blocking on read
     -- A cancellation of this request is spent. Cleared before the answer and not before the next request:
     -- the pool signals for a request once it has read the answer to the one before, which can be before the
@@ -901,8 +1054,47 @@ partial def workerLoop (cfg : Config) (warm : Command.State) (reqs : Array Req)
     cancelReset
     hOut.putStr (outLine ++ "\n")
     hOut.flush
+    -- The task ends with the worker, as in `lean` with the file's process: at once, without waiting for the workers
+    -- that this one forked (`waitChildren`), which go on and end as they would, so that the task stops now and not
+    -- once they have ended, with the run.
+    if retire then exitNow 0
+    freeDeferredKernelStates
+    restoreKeptState
   unless cfg.orphansReaped do waitChildren
   exitNow 0
+  return none
+
+/-- Runs `workerLoop` on the fifos `reqPath` and `resPath`, then, in the child of each `#spawn` that returns from it,
+on the child's own, and ends the process. -/
+def runWorker (cfg : Config) (warm : Command.State) (reqs : Array Req)
+    (reqPath resPath : String) (cpu : Option UInt32) : IO Unit := do
+  let mut fifos := (reqPath, resPath, cpu)
+  -- An error ends the worker here. Raised further, back through the code that forked it, it ran what follows there in
+  -- this process, down to the removal of the pool's scratch directory with every worker's fifos in it (B895).
+  try
+    repeat
+      match ← workerLoop cfg warm reqs fifos.1 fifos.2.1 fifos.2.2 with
+      | some next => fifos := next
+      | none => break
+  catch e =>
+    try IO.eprintln s!"[leaner] a worker ends: {e}" catch _ => pure ()
+    exitNow 1
+  exitNow 0
+
+/-- The slot of a worker that `spawnWorkers` could not fork (`startPidSet`): it never exists. -/
+def neverForked : UInt32 := 0xFFFFFFFF
+
+/-- For each worker of `[base, base + count)`, the worker that forks it in `spawnWorkers`' tree, `parent` for `base`
+itself (`none`: this process, the pool); `acc` holds the other workers'. -/
+partial def forkersOf (base count : Nat) (parent : Option Nat) (acc : Array (Option Nat)) : Array (Option Nat) := Id.run do
+  if count == 0 then return acc
+  let mut acc := acc.set! base parent
+  let mut owned := count
+  while owned > 1 do
+    let half := owned / 2
+    owned := owned - half
+    acc := forkersOf (base + owned) half (some base) acc
+  return acc
 
 /--
 Fork workers `[base, base + count)`, as a tree rather than a chain.
@@ -929,27 +1121,40 @@ way (the median 390 ms), and 335 ms after it this way (the median 334 ms).
 Returns `none` in the process that should carry on as the parent, and
 `some i` in each child, naming the worker it has become.
 -/
-partial def spawnWorkers (base count : Nat) : IO (Option Nat) := do
+partial def spawnWorkers (base count : Nat) (inWorker : Bool := false) : IO (Option Nat) := do
   if count == 0 then return none
   let pid ← forkProcess
   if pid == 0xFFFFFFFF then
-    throw (IO.userError s!"fork failed while spawning worker {base}")
-  if pid != 0 then
+    unless inWorker do throw (IO.userError s!"fork failed while spawning worker {base}")
+    -- A worker that cannot fork its subtree goes on as itself. The workers of the subtree never exist, and their
+    -- slots say so, for the pool's watch of the first opens (B894).
+    for k in [base:base + count] do startPidSet k.toUInt32 neverForked
     return none
-  -- Child: it owns `[base, base + count)`. While it owns more than itself, it forks the upper half
+  if pid != 0 then
+    -- The child becomes worker `base`: its pid, for the pool's watch of the first opens (B894).
+    startPidSet base.toUInt32 pid
+    return none
+  -- Child: its pid too, which the process that forked it may have ended before writing.
+  startPidSet base.toUInt32 (← IO.Process.getPID)
+  -- It owns `[base, base + count)`. While it owns more than itself, it forks the upper half
   -- of what it owns as a subtree of its own. Each recursive call returns `none` here, in the forking
   -- process; the processes it creates return their own index up through it.
   let mut owned := count
   while owned > 1 do
     let half := owned / 2
     owned := owned - half
-    if let some i := (← spawnWorkers (base + owned) half) then
+    if let some i := (← spawnWorkers (base + owned) half (inWorker := true)) then
       return some i
   return some base
 
 /-- Have the spare behind `hw`/`hr`, taken over and still pristine, fork worker `j` on fresh fifos: its
-handles and pid, or `none` when the fork failed. The spare's reply comes before the fifos are opened, in
-the order the worker opens them. -/
+handles and pid, or `none` when the fork failed or the worker ended before it gave its pid. The spare's reply
+comes before the fifos are opened, in the order the worker opens them.
+
+Each open waits for the worker's open of the other end, and a worker that ended before it opened both, killed from
+outside or out of file descriptors, left the pool waiting in that open for ever (B891). So while the pool opens them, a
+task watches the worker, by the pid in the spare's reply, and once it has ended opens their other ends itself
+(`meetFifo`): the pool's opens return, and the worker's first line, its pid, reads empty. -/
 def forkSpareFrom (cfg : Config) (hw hr : IO.FS.Handle) (j : Nat) (cpu : Option UInt32)
     : IO (Option (IO.FS.Handle × IO.FS.Handle × UInt32)) := do
   let rp := s!"{cfg.scratch}/w{j}.req"
@@ -964,14 +1169,38 @@ def forkSpareFrom (cfg : Config) (hw hr : IO.FS.Handle) (j : Nat) (cpu : Option 
     ("cpu", (cpu.map (fun c => .num c.toNat)).getD .null),
     ("index", .num j)
   ]
+  -- A fork that failed leaves no fifos behind, in a pool that may run for days.
+  let removeFifos : IO Unit := do
+    for path in [rp, sp] do
+      try IO.FS.removeFile path catch _ => pure ()
   hw.putStr s!"#spawn {payload.compress}\n"
   hw.flush
   let reply := (← hr.getLine).trimAscii.toString
-  unless reply.startsWith "spawned " && reply != "spawned 0" do return none
-  let hw' ← IO.FS.Handle.mk rp IO.FS.Mode.write
-  let hr' ← IO.FS.Handle.mk sp IO.FS.Mode.read
-  let pid := ((← hr'.getLine).trimAscii.toString.toNat?.getD 0).toUInt32
-  return some (hw', hr', pid)
+  unless reply.startsWith "spawned " && reply != "spawned 0" do
+    removeFifos
+    return none
+  let child := (((reply.splitOn " ").getD 1 "").toNat?.getD 0).toUInt32
+  let opened ← IO.mkRef false
+  if child != 0 then
+    let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+      while !(← opened.get) do
+        if ← pidEnded child then
+          meetFifo rp
+          meetFifo sp
+        IO.sleep 5
+  try
+    let hw' ← IO.FS.Handle.mk rp IO.FS.Mode.write
+    let hr' ← IO.FS.Handle.mk sp IO.FS.Mode.read
+    let pid := ((← hr'.getLine).trimAscii.toString.toNat?.getD 0).toUInt32
+    if pid == 0 then
+      removeFifos
+      return none
+    return some (hw', hr', pid)
+  catch e =>
+    removeFifos
+    throw e
+  finally
+    opened.set true
 
 /-- A pool that cannot open the fifos of a worker it forked says so and ends, and its workers with it.
 The worker waits in its own open for ever, so the pool waited for it at its end: with too few file
@@ -1088,9 +1317,43 @@ def Config.exports (c : Config) : Bool :=
 def poolLanes (cfg : Config) (streaming : Bool) (size : Nat) : Nat :=
   if streaming then cfg.jobs else min cfg.jobs (max 1 size)
 
+/-- `LEANER_DISABLE_GROUPED_ORDER=1`: a batch with lanes is dispatched by weight alone (`groupedOrder`), for
+comparisons. -/
+private builtin_initialize groupedOrderEnabled : Bool ←
+  return (← IO.getEnv "LEANER_DISABLE_GROUPED_ORDER") != some "1"
+
+/-- `order` regrouped for a batch with lanes: the namespaces of the requests' targets by their total weight (heaviest
+first), the headers within a namespace by theirs, then the requests by weight; ties by index. A lane takes its requests
+in this order, so a worker checks related statements one after another, and the instance and unification answers they
+share are fresh in what it keeps and in its caches (S224: about 0.5 % fewer cycles on the 10,000 Mathlib proofs at 12
+jobs). The lightest namespaces come last, and the lightest requests last within each, so the batch's tail stays light,
+as by weight alone. -/
+def groupedOrder (reqs : Array Req) (order : Array Nat) : Array Nat := Id.run do
+  let mut spaceWeights : Std.HashMap String Nat := {}
+  let mut headerWeights : Std.HashMap (String × String) Nat := {}
+  for k in order do
+    let r := reqs[k]!
+    let space := r.targetNamespace
+    let header := r.header.getD ""
+    spaceWeights := spaceWeights.alter space fun w? => some (w?.getD 0 + r.weight)
+    headerWeights := headerWeights.alter (space, header) fun w? => some (w?.getD 0 + r.weight)
+  let keyed : Array (Nat × String × Nat × String × Nat × Nat) := order.map fun k =>
+    let r := reqs[k]!
+    let space := r.targetNamespace
+    let header := r.header.getD ""
+    (spaceWeights.getD space 0, space, headerWeights.getD (space, header) 0, header, r.weight, k)
+  let sorted := keyed.qsort fun (sw, s, hw, h, w, k) (sw', s', hw', h', w', k') =>
+    if sw != sw' then sw > sw' else
+    if s != s' then s < s' else
+    if hw != hw' then hw > hw' else
+    if h != h' then h < h' else
+    if w != w' then w > w' else k < k'
+  return sorted.map fun (_, _, _, _, _, k) => k
+
 /-- Identical requests (candidate, header, statement, target, deadline and file) get one check: the first is
 dispatched and its verdict is reported for each of them under their own ids. Only for a batch read
-up front; a streamed request cannot wait for one still in flight. -/
+up front; streamed requests are paired as they come (`StreamKey`, `StreamState`): a repeat waits for the verdict of
+the one being checked. -/
 def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : BatchPlan := Id.run do
   let mut plan : BatchPlan := { dup := Array.replicate reqs.size false }
   if dedupe then
@@ -1104,6 +1367,7 @@ def planBatch (cfg : Config) (reqs : Array Req) (lanes : Nat) (dedupe : Bool) : 
   let order := (batchOrder cfg reqs).filter fun k => !plan.dup[k]!
   let homes := if cfg.affinity then lanes else 1
   let homesOf := if cfg.affinity then batchHomes reqs order homes (cfg.headerCache > 0 || cfg.scopeHeaders) else none
+  let order := if groupedOrderEnabled && homesOf.isSome then groupedOrder reqs order else order
   return { plan with order, homesOf }
 
 /-- The batch and, for the pool, its plan. -/
@@ -1130,7 +1394,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     { sharedInstances := cfg.sharedInstances, candidateSnapshots := cfg.candidateSnapshots, stopAtFirstError := cfg.stopAtFirstError, headerCache := cfg.headerCache, scopeHeaders := cfg.scopeHeaders, headerPrefixes := cfg.headerPrefixes,
       -- A whole file is elaborated as `lean` elaborates it, its linters included (see `asLean` below).
       linters := cfg.linters || cfg.asLean }
-  Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks")
+  Lean.Turbo.ParallelBlocks.install cfg.blockHelpers (cfg.scratch ++ "/blocks") (linters := cfg.linters || cfg.asLean)
   if let some d := cfg.exportDir then
     if cfg.mode != .types && cfg.mode != .consts then IO.FS.createDirAll d
   if let some d := cfg.deltaDir then IO.FS.createDirAll d
@@ -1146,6 +1410,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     else pure none
 
   -- ---- Phase 1: import once. Everything expensive happens here. ----
+  -- Its first `[leaner]` line, before the import, which can take minutes: behind `ssh`, which exits 255 as its own
+  -- failure to start the engine does where the engine ends by a signal or the connection drops, a client tells the two
+  -- apart by it (`python/src/leaner/batch.py`, B941).
+  -- A run that saves a snapshot imports the modules it names, and one that loads a snapshot imports it (B956).
+  IO.eprintln s!"[leaner] importing {match cfg.saveSnapshot, cfg.snapshot with
+    | none, some file => s!"snapshot {file}" | _, _ => s!"'{cfg.imports}'"}"
   let t0 ← IO.monoMsNow
   let bundle? ← match cfg.nativeTactics with
     | some directory => Lean.Turbo.Engine.Native.load directory
@@ -1173,7 +1443,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let env := warmEnv.env
   let messages := warmEnv.messages
   -- The linter registries and the imported libraries' references as the imports left them, which
-  -- `Lean.Turbo.checkFile` puts back before each file.
+  -- `Lean.Turbo.checkFile` puts back before each file, and `Lean.Turbo.check` before each trusted header (B472).
   Lean.Elab.Command.Turbo.resetLinters
   Lean.Turbo.resetLibraryRefs env
   -- Bake the elaboration budget into the warm state's scope, so every check
@@ -1194,6 +1464,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   -- declaration's body and its kernel check would run in a task the batch path never waits for, so a bad proof's
   -- error would arrive after its verdict. See `Lean.Turbo.Engine.Gate`.
   let baseOpts : Options := baseOpts.erase `Elab.async
+  -- On, as `lean` sets it for a file (`runFrontend`): `#where` shows it there (B736). A whole file's scope holds it
+  -- anyway (`withKernelChecks`).
+  let baseOpts : Options := internal.cmdlineSnapshots.setIfNotSet baseOpts true
   -- `checkAgainst` replays every added declaration through the kernel; the elaborator's own
   -- kernel pass would check each proof and auxiliary lemma a second time. A flag tells `addDecl`, not an
   -- option, which a candidate's code would read (B337); a whole file turns it off (`Lean.Turbo.checkFile`).
@@ -1229,7 +1502,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- see `Lean.Turbo.Engine.Watchdog` for why not by signal.
     IO.eprintln s!"[leaner] tactic server ready (heartbeats={cfg.heartbeats}, timeout={cfg.timeoutS}s, isolated={cfg.isolateTactics})"
     Lean.Turbo.Engine.serverLoop warm (cfg.timeoutS * 1000) cfg.isolateTactics cfg.scratch cfg.tacticLanes
-      cfg.strict
+      cfg.strict cfg.ownScratch
     return
 
   -- ---- Read the batch up front, unless streaming. ----
@@ -1251,6 +1524,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   let reqs := (← reqsRef.get).toArray
   -- The clock starts before the prebuild, so the reported time includes it.
   let tStart ← IO.monoMsNow
+  -- Lines a streaming pool's reader answered itself once no worker was left (B898), each race counted by its
+  -- alternatives as `reqsRef` counts them: they are checks of the run, as those swept are.
+  let lateChecks ← IO.mkRef 0
   -- Before any fork: see `prebuildSearchIndexes`. Only the modes that fork
   -- gain from it, and only when something will search; then always, pinned or
   -- not. A worker builds an index alone, single-threaded (4 to 5 s on the Mac,
@@ -1277,8 +1553,12 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
   | .inline =>
     -- A deadline stops a check only in a process that takes them, as a pool's workers do.
     try installCancelHandler catch _ => pure ()
+    -- What the kernel built for a check that a deadline stops is freed after the answer, as in a worker (B404).
+    deferKernelFrees true
+    -- Each request begins in the folder and with the environment variables the engine began with, as in a worker.
+    keepCheckingState
     for r in reqs do
-      if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+      if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
       setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
       let res ← try checkRequest cfg warm r
                 catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
@@ -1287,6 +1567,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       IO.println ((res.toJson r.id).compress)
       -- A later request that ends the process, at its time limit or in a crash, leaves this verdict given.
       (← IO.getStdout).flush
+      freeDeferredKernelStates
+      restoreKeptState
 
   | .types =>
     let out := cfg.exportDir.getD "/tmp/leaner-types.tsv"
@@ -1389,18 +1671,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       (← IO.getStdout).flush
       let pid ← forkProcess
       if pid == 0xFFFFFFFF then
-        -- Without this the `else` branch below calls `waitAny`, which blocks
-        -- forever when there is no child to reap.
+        -- Without this the `else` branch below waits for a child that was never forked.
         IO.println (failJson r.id "fork failed")
       else if pid == 0 then
         endWith owner
+        -- The child begins with the environment `lean FILE` gives a file, as a worker does (B463).
+        hideLaunchSwitch
         if cfg.singleThreaded then setSingleThreaded true
         -- Both caps in the child, before it starts: this is the one place
         -- besides a pool worker where breaching them costs a single check.
         if cfg.memLimitMb > 0 then
-          setLimits (UInt64.ofNat (cfg.memLimitMb * 1024 * 1024)) 0
-        if cfg.timeoutS > 0 then setLimits 0 (UInt32.ofNat cfg.timeoutS)
+          setLimits (limitBytes cfg.memLimitMb) 0
+        if cfg.timeoutS > 0 then setLimits 0 (limitSecs cfg.timeoutS)
         try installCancelHandler catch _ => pure ()
+        -- What the kernel built for a check that a deadline stops is kept, not freed before the verdict: the child
+        -- ends once it has written it (B404).
+        deferKernelFrees true
         setDeadlineMs (r.deadlineMs.getD cfg.deadlineMs)
         let res ← try checkRequest cfg warm r
                   catch e => pure { ok := false, errors := #[e.toString] : CheckResult }
@@ -1408,7 +1694,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         exitNow 0
         return
       else
-        let _ ← waitAny
+        -- Its own child, by its pid. With `--warm-contexts` this process elaborates the trusted headers itself, and a
+        -- process that a header's code started and did not wait for was reaped in the child's place: the request was
+        -- read before its child had answered, `child produced no result`, and so was each one after it (B543).
+        let _ ← try waitPid pid true catch _ => pure 0
         let s ← try IO.FS.readFile out catch _ => pure ""
         try IO.FS.removeFile out catch _ => pure ()
         IO.println (if s.trimAscii.toString.isEmpty then failJson r.id "child produced no result" else s.trimAscii.toString)
@@ -1425,6 +1714,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let cpus ← if cfg.pin then cpusBySpeed else pure #[]
     -- Before the workers fork, so they share it: the load their block helpers fit into.
     if cfg.blockHelpers > 0 then Lean.Turbo.ParallelBlocks.loadInit 0
+    -- Before the workers fork, so they share it: how many spares can take a worker's place (B532).
+    sparesInit
+    sparesSet resident.toUInt32
+    -- Before the workers fork, so they share it: their pids, written by the processes that fork them (B894).
+    startPidsInit total.toUInt32
 
     let tFifo0 ← IO.monoMsNow
     let mut paths : Array (String × String) := #[]
@@ -1456,21 +1750,68 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       let (rp, sp) := paths[i]!
       let cpu := if cpus.isEmpty then none else some cpus[i % cpus.size]!
       Lean.Turbo.ParallelBlocks.helperSlotRef.set (Lean.Turbo.ParallelBlocks.workerSlot i)
-      workerLoop cfg warm reqs rp sp cpu
-      exitNow 0
+      runWorker cfg warm reqs rp sp cpu
       return
     | none => pure ()
+    -- Run by `leaner check`, the pool ends when `leaner` is gone, its workers with it. Killed, `leaner` left them
+    -- running until their next verdict, whose write failed: for a proof that never looks up, until `--timeout`
+    -- (B611). A thread of its own waits for that, started once every worker is forked.
+    endWith cfg.ownedBy
     let tFork ← IO.monoMsNow
     IO.eprintln s!"[leaner] forked {total} workers ({n} active, {resident} spare, {spares - resident} more on demand) in {tFork - tFifo1} ms, {total * 2} fifos in {tFifo1 - tFifo0} ms, pin={cfg.pin}{if cpus.isEmpty then "" else s!" (first cpus {cpus.toList.take 8})"}"
 
     -- Open the parent ends in the same order the workers do, or both block. One thread per
     -- worker: 96 rendezvous in sequence with freshly forked workers took 165 ms.
     -- Each worker's first line is its pid, which cancellation signals go to.
-    let opens ← paths.mapM fun (rp, sp) => IO.asTask (prio := Task.Priority.dedicated) do
-      let hw ← IO.FS.Handle.mk rp IO.FS.Mode.write
-      let hr ← IO.FS.Handle.mk sp IO.FS.Mode.read
-      let line ← hr.getLine
-      return (hw, hr, (line.trimAscii.toString.toNat?.getD 0).toUInt32, (← IO.monoMsNow) - tFork)
+    -- A worker that ended before it opened its own ends, killed from outside or by an out-of-memory killer, left its
+    -- open, and so the pool, waiting for ever (B894). While the opens wait, a task watches the workers whose pids the
+    -- processes that forked them have written (`startPidSet`), and opens both ends of the fifos of one that has ended
+    -- (`meetFifo`, as for a spare forked on demand, B891): its open returns, and its first line reads empty, pid 0.
+    -- A worker whose forker ended before forking it, or could not fork it, never exists, and is met so too: its slot
+    -- says so, or stays empty once its forker has ended or never existed itself. A forker that ended just after its
+    -- fork leaves its child to write its own pid, so an empty slot counts only after a second.
+    let forkers := forkersOf n resident none (forkersOf 0 n none (Array.replicate total none))
+    let opened ← paths.mapM fun _ => IO.mkRef false
+    let opens ← (paths.zip opened).mapM fun ((rp, sp), done) => IO.asTask (prio := Task.Priority.dedicated) do
+      try
+        let hw ← IO.FS.Handle.mk rp IO.FS.Mode.write
+        let hr ← IO.FS.Handle.mk sp IO.FS.Mode.read
+        let line ← hr.getLine
+        return (hw, hr, (line.trimAscii.toString.toNat?.getD 0).toUInt32, (← IO.monoMsNow) - tFork)
+      finally
+        done.set true
+    let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+      let mut emptySince : Std.HashMap Nat Nat := {}
+      repeat
+        let mut waiting : Array Nat := #[]
+        for i in [0:paths.size] do
+          if let some done := opened[i]? then
+            unless ← done.get do waiting := waiting.push i
+        if waiting.isEmpty then break
+        -- A forker's index is below those of the workers it forks, so one pass in index order settles each worker:
+        -- `never`, it will not exist; `ended`, it existed and has ended.
+        let now ← IO.monoMsNow
+        let mut never := Array.replicate total false
+        let mut ended := Array.replicate total false
+        for i in [0:total] do
+          let pid ← startPidGet i.toUInt32
+          if pid == neverForked then
+            never := never.set! i true
+          else if pid != 0 then
+            ended := ended.set! i (← pidEnded pid)
+          else if let some (some f) := forkers[i]? then
+            if never[f]! then
+              never := never.set! i true
+            else if ended[f]! then
+              let since := emptySince.getD i now
+              emptySince := emptySince.insert i since
+              if now - since ≥ 1000 then never := never.set! i true
+        for i in waiting do
+          if never[i]! || ended[i]! then
+            let some (rp, sp) := paths[i]? | continue
+            meetFifo rp
+            meetFifo sp
+        IO.sleep 20
     let mut hs : Array (IO.FS.Handle × IO.FS.Handle) := #[]
     let mut pids : Array UInt32 := #[]
     let mut readyAt : Array Nat := #[]
@@ -1483,9 +1824,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       readyAt := readyAt.push ready
     let sortedReady := readyAt.qsort (· < ·)
     IO.eprintln s!"[leaner] workers ready {(← IO.monoMsNow) - tFork} ms after the fork (first {sortedReady[0]?.getD 0}, median {sortedReady[sortedReady.size / 2]?.getD 0}, last {sortedReady.back?.getD 0} ms)"
+    -- The workers that ended before they opened their fifos, or were never forked (B894): the pool goes on without
+    -- them. A spare among them is not among the free spares, and its place goes back to the spares forked on demand,
+    -- which a spare still there forks; an active one's lane takes a spare before it sends anything, as for a worker
+    -- that died (`runLane`). A pid of 0 is never signalled: `kill(0, …)` reaches the whole process group.
+    let deadAtStart : Std.HashSet Nat := Std.HashSet.ofList ((List.range pids.size).filter fun i => pids[i]! == 0)
+    let deadSpares := ((List.range total).drop n).countP deadAtStart.contains
+    for i in [0:total] do
+      if deadAtStart.contains i then
+        let slot ← startPidGet i.toUInt32
+        if slot == 0 || slot == neverForked then
+          IO.eprintln s!"[leaner] worker {i} was never forked; the pool goes on without it"
+        else
+          IO.eprintln s!"[leaner] worker {i} ended before it opened its fifos; the pool goes on without it"
+        if i ≥ n then
+          for path in [s!"{cfg.scratch}/w{i}.req", s!"{cfg.scratch}/w{i}.res"] do
+            try IO.FS.removeFile path catch _ => pure ()
+    if deadSpares > 0 then sparesSet (resident - deadSpares).toUInt32
     -- Grown by the spares forked on demand; indexed by worker number.
-    let hsRef ← IO.mkRef (Std.HashMap.ofList (hs.toList.zipIdx.map fun (h, i) => (i, h)))
-    let pidsRef ← IO.mkRef (Std.HashMap.ofList (pids.toList.zipIdx.map fun (p, i) => (i, p)))
+    let hsRef ← IO.mkRef (Std.HashMap.ofList
+      ((hs.toList.zipIdx.filter fun (_, i) => !deadAtStart.contains i).map fun (h, i) => (i, h)))
+    let pidsRef ← IO.mkRef (Std.HashMap.ofList
+      ((pids.toList.zipIdx.filter fun (_, i) => !deadAtStart.contains i).map fun (p, i) => (i, p)))
 
     -- The work queue is a channel of request indices plus a retry list: indices
     -- a lane claimed but whose worker died before answering them. Retries come
@@ -1500,9 +1860,21 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let firstOf := plan.firstOf
     let dupsOf := plan.dupsOf
     let retryRef ← Lean.Turbo.Engine.Mutex.new ([] : List Nat)
+    -- Requests the lanes hold: claimed, and neither answered nor handed back. A worker that dies, or ends after a
+    -- request that left a task running, hands back those it held behind the one it ended on, so a lane that finds the
+    -- input ended and the queues empty ends only once none is held: the lanes had ended, and left them to the sweep
+    -- below (B540). A request counts from before a lane takes it (`claim`), so a lane that looks for one to take sees
+    -- the request or the count, never neither.
+    let held ← Lean.Turbo.Engine.Counter.new
+    -- Requests handed back by a worker that died with no spare left: those that no worker is left to take are answered
+    -- by the sweep below as queued for it.
+    let noSpareRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    -- The lanes' lines on standard error, which cannot fail the lane that writes one: the other lanes wait for the count
+    -- it gives back (B540).
+    let note : String → IO Unit := fun s => do try IO.eprintln s catch _ => pure ()
     -- Answered request indices. Persistent, for the same reason as `reqsRef`: an array held
     -- in a shared reference was copied and re-marked for sharing once per answer.
-    let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentHashSet Nat)
+    let doneRef ← Lean.Turbo.Engine.Mutex.new ({} : AnsweredSet)
     let outLock ← Lean.Turbo.Engine.Mutex.new ()
     -- Streamed requests cannot be deduplicated up front, so the verdicts of the last
     -- `streamCacheCapacity` distinct streamed requests are kept, and a repeat is answered from
@@ -1512,8 +1884,25 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     let streamHits ← IO.mkRef 0
     -- Whether a stream's input has ended: a pool whose lanes end before it has no worker left.
     let inputEnded ← IO.mkRef false
+    -- The error its reader stopped at, if any: its input then ended without its end being read.
+    let readFailed ← IO.mkRef (none : Option String)
+    -- A pool whose last worker is gone answers every line its reader takes until its input ends, or until the reader
+    -- has waited `quietMs` for a line (B898). The reader handles each line under `readLock`, so that the pool's look at
+    -- its requests comes before or after a line, never inside one: a request half registered, a race whose
+    -- alternatives are not yet its own, a repeat answered from the stream's verdicts but not yet marked answered.
+    -- Once `closing` is set (the lanes ended), the reader answers what it takes itself, through `say`; once
+    -- `readStopped` is set (the pool ends with its input open), it takes nothing more. `readerBusy`: whether the reader
+    -- holds a line it took; `lastDoneAt`: when it last finished one, or when `closing` was set if that is later
+    -- (`IO.monoMsNow`).
+    let readLock ← Lean.Turbo.Engine.Mutex.new ()
+    let closing ← IO.mkRef false
+    let readStopped ← IO.mkRef false
+    let readerBusy ← IO.mkRef false
+    let lastDoneAt ← IO.mkRef 0
+    -- Requests the reader answered itself as not attempted once the lanes had ended, a race by its alternatives.
+    let lateFailed ← IO.mkRef 0
     let streamKey : Req → StreamKey := fun r =>
-      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable)
+      (r.cmd, r.header.getD "", r.statement.getD "", r.target.getD "", r.file, r.unreadable, r.deadlineMs)
     -- A queue per lane: a request goes to the lane its header and statement hash to, so one
     -- worker prepares the statement and keeps its candidates' snapshots, and a lane whose queue
     -- is empty takes from the others. `tickets` holds one unit per request queued anywhere; a
@@ -1533,7 +1922,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Races and cancellations (streaming): the groups, each member's group, the ids of groups and
     -- of plain requests, the indices the pool cancelled, those cancelled before a worker took them,
     -- the request each lane's worker is checking, and the worker each lane drives.
-    -- Persistent, as `reqsRef` is: they grow with the requests, in references the lanes share.
+    -- Persistent, as `reqsRef` is: they grow with the requests, in references the lanes share. What they hold of a
+    -- request or a race is let go once it is answered (`emitLine`, `emitRace`), and a race's group becomes
+    -- `RaceGroup.settled`: a stream kept all of it for its life, a few hundred bytes a request and kilobytes a
+    -- race (B558).
     let groupsRef ← Lean.Turbo.Engine.Mutex.new ({} : PersistentArray RaceGroup)
     let raceOf ← IO.mkRef ({} : PersistentHashMap Nat Nat)
     let raceIds ← IO.mkRef ({} : PersistentHashMap String Nat)
@@ -1572,34 +1964,32 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Stop a request: a signal to the worker checking it, or a mark that keeps a queued one from
     -- being taken; one sent to a worker and not yet taken up by its lane's reader is signalled then.
     let cancelRequest : Nat → IO Unit := fun k => do
-      -- One step with the look at the lanes: a reader that takes `k` up after it sees the mark and signals.
-      let lane? ← cancelledRef.atomically (do
-        modify (·.insert k)
-        return (← laneCurrent.get).findIdx? (· == some k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO (Option Nat))
-      match lane? with
-      | some lane =>
+      -- An answered request has nothing to stop: it is marked for nothing, under the lock under which `emitLine` lets
+      -- go of the marks of the requests it answers, or a race's alternatives that were answered before the winner
+      -- were marked for the stream's life (B558).
+      let lane? ← doneRef.atomically (do
+        if (← get).contains k then return none
+        -- One step with the look at the lanes: a reader that takes `k` up after it sees the mark and signals.
+        let lane? ← (cancelledRef.atomically (do
+          modify (·.insert k)
+          return (← laneCurrent.get).findIdx? (· == some k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO (Option Nat))
+          : IO (Option Nat))
+        if lane?.isNone then
+          (droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
+        return lane? : Lean.Turbo.Engine.AtomicT AnsweredSet IO (Option Nat))
+      if let some lane := lane? then
         let wi := (← laneWorker.get).getD lane lane
         if let some pid := (← pidsRef.get)[wi]? then
           try signalCancel pid catch e => IO.eprintln s!"[leaner] could not signal worker {wi}: {e}"
-      | none => droppedRef.atomically (modify (·.insert k) : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
     let isDropped : Nat → IO Bool := fun k =>
       droppedRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
     if streaming then
       let stdin ← IO.getStdin
       let seenUnknown ← IO.mkRef ({} : Std.HashSet String)
       let lineNo ← IO.mkRef 0
-      -- `.dedicated`: it spends its life blocked on stdin.
-      let _ ← IO.asTask (prio := Task.Priority.dedicated) do
-        repeat
-          let line ← stdin.getLine
-          if line.isEmpty then break
-          let t := line.trimAscii.toString
-          if t.isEmpty then continue
-          -- What names a line without an `id` (`req-N`, `parse-error-N`, `race-N`): its position among the lines,
-          -- as in a batch, where races and cancels count as one line each.
-          let n ← lineNo.modifyGet fun i => (i, i + 1)
-          let json? := (parseJson t).toOption
-          let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
+      -- One line's handling, under `readLock`. `n`: what names a line without an `id` (`req-N`, `parse-error-N`,
+      -- `race-N`), its position among the lines, as in a batch, where races and cancels count as one line each.
+      let handle : String → Nat → Option Json → Option String → IO Unit := fun t n json? op? => do
           if op? == some "cancel" then
             let id := (json?.bind fun j => (j.getObjValAs? String "id").toOption).getD ""
             match (← raceIds.get).find? id with
@@ -1608,14 +1998,15 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 let gs ← get
                 let grp := gs.get! g
                 if grp.winner.isSome || grp.cancelled || grp.pending == 0 then return #[]
-                set (gs.set g { grp with cancelled := true })
+                set (gs.set g RaceGroup.settled)
                 return grp.members : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Array Nat))
               if !members.isEmpty then
+                raceIds.modify fun m => if m.find? id == some g then m.erase id else m
                 say (failJson id "canceled" (canceled := true))
                 for m in members do cancelRequest m
             | none =>
               if let some k := (← idIndex.get).find? id then cancelRequest k
-            continue
+            return
           if op? == some "race" then
             let j := json?.get!
             -- An `id` that is no string is refused as a plain request's is (`requestId`), under its own text, rather
@@ -1623,25 +2014,37 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             if let .ok other := j.getObjVal? "id" then
               unless (other matches .str _ | .null) do
                 say (failJson other.compress "`id` must be a string")
-                continue
+                return
             let id := (j.getObjValAs? String "id").toOption.getD s!"race-{n}"
             -- Kernel mode's lines are terms, and a race's alternatives are proof texts.
             if cfg.mode == .kernel then
               say ({ id, ok := false, error := some "`race` takes proof texts: in kernel mode, send each term as a line of its own" : TermResult }).toJson.compress
-              continue
+              return
             let alts? := (j.getObjValAs? (Array String) "alternatives").toOption
             if alts?.isNone && (j.getObjVal? "alternatives").toOption.isSome then
               say (failJson id "`alternatives` must be a list of strings")
-              continue
+              return
             let alts := alts?.getD #[]
             if alts.isEmpty then
               say (failJson id "race without alternatives")
-              continue
+              return
+            if let some why := textFieldError? j ["header", "statement", "target"] then
+              say (failJson id why)
+              return
             let header := (j.getObjValAs? String "header").toOption
             let statement := (j.getObjValAs? String "statement").toOption
             let target := (j.getObjValAs? String "target").toOption
             let .ok deadlineMs := budgetField? j "deadline_ms"
-              | say (failJson id "`deadline_ms` must be a natural number"); continue
+              | say (failJson id "`deadline_ms` must be a natural number"); return
+            if ← closing.get then
+              -- No worker is left: answered as the race whose alternatives no worker took is (`emitRace`, B898), and
+              -- counted by its alternatives, as a race the pool swept is.
+              lateFailed.modify (· + alts.size)
+              lateChecks.modify (· + alts.size)
+              say (raceFailedLine id alts.size
+                ((Array.range alts.size).map (s!"alternative {·}: not attempted (all workers exhausted)")) true
+                (unchecked := true))
+              return
             let mut members := #[]
             for i in [0:alts.size] do
               let member : Req := { id := s!"{id}#{i}", cmd := alts[i]!, header, statement, target, deadlineMs }
@@ -1661,10 +2064,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             for k in members do
               feed k ((g + i) % homes)
               i := i + 1
-            continue
-          if cfg.mode != .kernel then
-            warnUnknownFields t seenUnknown cfg.files
-            if let some op := op? then warnUnknownOp op seenUnknown
+            return
+          if ← closing.get then
+            -- No worker is left: a line that cannot be read is refused as a worker refuses it, a repeat of an
+            -- answered request has its verdict, as before, and anything else is answered as a request no worker
+            -- took (B898).
+            let r := parseReq t n
+            lateChecks.modify (· + 1)
+            if let some why := r.unreadable then
+              say (if cfg.mode == .kernel then kernelVerdict r "" else failJson r.id why)
+              return
+            let known? ← if cfg.mode != .pool || cfg.exports then pure none else
+              streamState.atomically (do return (← get).answered.find? (streamKey r)
+                : Lean.Turbo.Engine.AtomicT StreamState IO (Option String))
+            match known? with
+            | some text =>
+              streamHits.modify (· + 1)
+              say (withId text r.id)
+            | none =>
+              lateFailed.modify (· + 1)
+              let text := failJson r.id "not attempted (all workers exhausted)" (unchecked := true)
+              say (if cfg.mode == .kernel then kernelVerdict r text else text)
+            return
           let k ← reqsRef.modifyGet fun a => (a.size, a.push (parseReq t n))
           let r := (← reqsRef.get).get! k
           idIndex.modify (·.insert r.id k)
@@ -1691,13 +2112,53 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             streamHits.modify (· + 1)
             say (withId text r.id)
             doneRef.atomically do modify (·.insert k)
-            reqsRef.modify (·.set k { id := "", cmd := "" })
+            idIndex.modify fun m => if m.find? r.id == some k then m.erase r.id else m
+            reqsRef.modify (·.set k Req.released)
           -- Counted once it has that verdict (`emitLine`): one that a deadline stopped is not kept, and the repeat
           -- is then checked itself (B299).
           | some none => pure ()
           | none => feed k (homeOf r)
-        inputEnded.set true
-        try tickets.close catch _ => pure ()
+      -- `.dedicated`: it spends its life blocked on stdin.
+      let _ ← IO.asTask (prio := Task.Priority.dedicated) do
+        -- However the reading ends, an error included, the input counts as ended: the lanes and the pool's end wait
+        -- for that (rev-m80 A4).
+        try
+          repeat
+            let line ← stdin.getLine
+            if line.isEmpty then break
+            -- Busy from the moment a line is in hand, so that the pool does not end while it is handled; the pool can
+            -- still end between the line's arrival and this mark, which bounds its wait for a line (B898).
+            readerBusy.set true
+            let t := line.trimAscii.toString
+            if t.isEmpty then
+              readerBusy.set false
+              continue
+            let n ← lineNo.modifyGet fun i => (i, i + 1)
+            let json? := (parseJson t).toOption
+            let op? := json?.bind fun j => (j.getObjValAs? String "op").toOption
+            -- Written outside the lock: a client that is slow to read standard error holds only the reader. A
+            -- standard error that cannot be written to stops nothing.
+            if cfg.mode != .kernel && op? != some "cancel" && op? != some "race" then
+              try
+                warnUnknownFields t seenUnknown cfg.files
+                if let some op := op? then warnUnknownOp op seenUnknown
+              catch _ => pure ()
+            let stopped ← readLock.atomically (do
+              if ← readStopped.get then return true
+              handle t n json? op?
+              return false : Lean.Turbo.Engine.AtomicT Unit IO Bool)
+            lastDoneAt.set (← IO.monoMsNow)
+            readerBusy.set false
+            if stopped then break
+        catch e =>
+          -- An input whose read fails, as a non-blocking one with no line ready does, has not ended: the pool says so
+          -- at its end, and exits 1 (found by a review of the fixes).
+          readFailed.set (some (toString e))
+        finally
+          readerBusy.set false
+          -- Under the lock, so that the pool's decision that its input stayed open is not overtaken by its end.
+          readLock.atomically (inputEnded.set true : Lean.Turbo.Engine.AtomicT Unit IO Unit)
+          try tickets.close catch _ => pure ()
     else
       for k in plan.order do
         feed k (match plan.homesOf with | some hs => hs[k]! | none => homeOf reqs[k]!)
@@ -1706,20 +2167,38 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- Grown as requests arrive, so it serves streaming and batch alike.
     -- Workers that were forked but are not dispatching. A lane claims one when
     -- its own worker dies. This is what `--spares` has always promised.
-    let freeRef ← Lean.Turbo.Engine.Mutex.new ((List.range total).drop n)
+    let freeRef ← Lean.Turbo.Engine.Mutex.new (((List.range total).drop n).filter (!deadAtStart.contains ·))
 
     -- `stop` is the lane's own death flag: a writer waiting on an open but
     -- empty feed leaves as soon as its reader raises it. See `Chan.recvUnless`.
+    -- A request it returns is already counted in `held`: the count is taken before the request, and given back when
+    -- there was none to take (B540).
     let claim : Nat → IO.Ref Bool → IO (Option Nat) := fun lane stop => do
-      let retried ← retryRef.atomically do
+      let takeRetry : IO (Option Nat) := retryRef.atomically do
         match ← get with
         | k :: rest => set rest; pure (some k)
         | [] => pure none
-      match retried with
+      held.inc
+      match ← takeRetry with
       | some k => pure (some k)
       | none =>
         match (← tickets.recvUnless stop).get with
-        | none => pure none
+        | none =>
+          held.dec
+          -- The input has ended and the queues are empty, or this lane's worker is gone. A request another lane holds
+          -- can still come back (B540): the lane takes one that does, and ends once none is held.
+          let mut back : Option Nat := none
+          repeat
+            if ← stop.get then break
+            held.inc
+            back ← takeRetry
+            if back.isSome then break
+            held.dec
+            let ready ← held.waitZeroOr do
+              return (← stop.get) || !(← retryRef.atomically (do return (← get).isEmpty
+                : Lean.Turbo.Engine.AtomicT (List Nat) BaseIO Bool))
+            unless ready do break
+          pure back
         | some () =>
           -- The lane's own queue first, then the others from the next one on. The ticket says a
           -- request is queued somewhere; another lane's take between two looks only moves it.
@@ -1732,6 +2211,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                     found := some k
                     if i > 0 then stolen.modify (· + 1)
             if found.isSome then break
+          if found.isNone then held.dec
           pure found
 
     -- Requests to check again. While the input is open each is queued as a request just read, so that a
@@ -1746,35 +2226,76 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
         retryRef.atomically (modify (left.toList ++ ·) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
 
     -- Spares still to fork and forks under way: a lane finding no spare waits for one in flight.
-    let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident, 0)
-    let takeSpare : IO (Option Nat) := do
+    let demandRef ← Lean.Turbo.Engine.Mutex.new (total, spares - resident + deadSpares, 0)
+    -- The spares that can take a worker's place now, free or being forked, for the workers to read (B532).
+    let publishSpares : IO Unit := do
+      let free ← freeRef.atomically (do return (← get).length : Lean.Turbo.Engine.AtomicT (List Nat) IO Nat)
+      let busy ← demandRef.atomically (do return (← get).2.2 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Nat)
+      sparesSet (free + busy).toUInt32
+    -- Takes a free spare and, in the same step, claims the fork of the spare that replaces it, after giving a
+    -- retiring worker's spare back to the budget (B154): a lane that finds no free spare meanwhile sees that fork under
+    -- way and waits for it. Taken one after the other, such a lane gave up while the budget had room, and its worker's
+    -- requests went unchecked (B533). demandRef's lock is taken around freeRef's, an order no other code reverses.
+    let takeOne : Bool → IO (Option (Nat × Option Nat)) := fun retired =>
+      demandRef.atomically do
+        let w? ← (freeRef.atomically do
+            match ← get with
+            | []      => pure none
+            | w :: ws => set ws; pure (some w)
+          : IO (Option Nat))
+        let some w := w? | return none
+        let (j, left, busy) ← get
+        let left := if retired then left + 1 else left
+        if left == 0 then
+          set (j, left, busy)
+          return some (w, none)
+        set (j + 1, left - 1, busy + 1)
+        return some (w, some j)
+    -- A free spare and the index claimed for its replacement, if the budget has room; `none` when no spare is free and
+    -- none is being forked.
+    let takeSpare : Bool → IO (Option (Nat × Option Nat)) := fun retired => do
       repeat
-        let taken ← freeRef.atomically do
-          match ← get with
-          | []      => pure none
-          | w :: ws => set ws; pure (some w)
-        if taken.isSome then return taken
+        if let some taken ← takeOne retired then
+          publishSpares
+          return some taken
         let pending ← demandRef.atomically (do return (← get).2.2 > 0 : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Bool)
-        unless pending do return none
+        unless pending do
+          -- A fork that ended added its spare to the list before it stopped counting as under way: one more look.
+          let taken ← takeOne retired
+          if taken.isSome then publishSpares
+          return taken
         IO.sleep 5
       return none
-    let replenish : Nat → IO Unit := fun wi' => do
-      let claimIndex : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO (Option Nat) := do
-        let (j, left, busy) ← get
-        if left == 0 then return none
-        set (j + 1, left - 1, busy + 1)
-        return some j
-      let some j ← demandRef.atomically claimIndex | return
-      let some (hw, hr) := (← hsRef.get)[wi']? | return
-      let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
-      -- A spare that died meanwhile fails the write or answers nothing: no replacement, not a dead lane.
-      match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
-      | some (hw', hr', pid) =>
-        hsRef.modify (·.insert j (hw', hr'))
-        pidsRef.modify (·.insert j pid)
-        freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
-      | none => IO.eprintln s!"[leaner] spare {wi'} could not fork a replacement"
-      demandRef.atomically (modify (fun (j, left, busy) => (j, left, busy - 1)) : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+    -- Whether spare `wi'` answers `#alive`: one that died while it waited, killed from outside, fails the write or
+    -- answers nothing (B538).
+    let answers : Nat → IO Bool := fun wi' => do
+      let some (hw, hr) := (← hsRef.get)[wi']? | return false
+      try
+        hw.putStr "#alive\n"
+        hw.flush
+        return (← hr.getLine).trimAscii.toString == "alive"
+      catch _ => return false
+    -- Forks spare `j`, claimed when spare `wi'` was taken, from `wi'`. The claim ends either way, and a fork that did
+    -- not happen gives its unit back to the budget. Says whether `wi'` is alive, which a fork it made shows and
+    -- `answers` tells otherwise, and whether a claimed fork failed (B538).
+    let replenish : Nat → Option Nat → IO (Bool × Bool) := fun wi' j? => do
+      let some j := j? | return (← answers wi', false)
+      let forked ← match (← hsRef.get)[wi']? with
+        | none => pure false
+        | some (hw, hr) => do
+          let cpu := if cpus.isEmpty then none else some cpus[j % cpus.size]!
+          match ← (try forkSpareFrom cfg hw hr j cpu catch _ => pure none) with
+          | some (hw', hr', pid) =>
+            hsRef.modify (·.insert j (hw', hr'))
+            pidsRef.modify (·.insert j pid)
+            freeRef.atomically (modify (· ++ [j]) : Lean.Turbo.Engine.AtomicT (List Nat) IO Unit)
+            pure true
+          | none => pure false
+      demandRef.atomically (modify (fun (j, left, busy) => (j, if forked then left else left + 1, busy - 1))
+        : Lean.Turbo.Engine.AtomicT (Nat × Nat × Nat) IO Unit)
+      publishSpares
+      if forked then return (true, false)
+      return (← answers wi', true)
 
     -- A verdict's bookkeeping: the stream cache, the duplicates waiting on it, and the done set.
     -- `print`: whether the request's own line is written; a race member's is not. `conclusive`:
@@ -1813,12 +2334,22 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           for line in lines do h.putStrLn line
           h.flush
         catch e => outputGone e
+      let answered := dups.push k
       doneRef.atomically do
         modify fun d => dups.foldl (·.insert ·) (d.insert k)
+        -- An answered request is not taken, checked or stopped again, and `cancelRequest` marks none: what a
+        -- cancellation marked of these is let go with them (B558).
+        (cancelledRef.atomically (modify fun s => answered.foldl (·.erase ·) s
+          : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
+        (droppedRef.atomically (modify fun s => answered.foldl (·.erase ·) s
+          : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit) : IO Unit)
       -- An answered request is not read again, and a stream has no end: its text is let go here, or the
-      -- pool holds every request it was ever sent.
+      -- pool holds every request it was ever sent; so is its id, unless a later request took it (B558).
       if streaming then
-        reqsRef.modify fun reqs => (dups.push k).foldl (·.set · { id := "", cmd := "" }) reqs
+        idIndex.modify fun ids => answered.foldl (fun ids d =>
+          let id := (all.get! d).id
+          if ids.find? id == some d then ids.erase id else ids) ids
+        reqsRef.modify fun reqs => answered.foldl (·.set · Req.released) reqs
     -- A race member's verdict. The first to pass, `ok` without `sorry` (what `leaner check` counts as
     -- correct), is the race's verdict and cancels the rest: a `sorry` is quick and would otherwise beat
     -- every proof that takes longer. When none passes, the verdict is that of the first alternative, in the
@@ -1837,18 +2368,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           | some j => (((j.setObjVal! "id" (.str grp.id)).setObjVal! "alternative" (.num pos)).setObjVal!
               "alternatives" (.num grp.members.size)).compress
           | none => text
+        -- The race's verdict is given now: the alternatives still out change nothing (B558).
+        let settle : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO Unit := do
+          set (gs.set g RaceGroup.settled)
+          raceIds.modify fun m => if m.find? grp.id == some g then m.erase grp.id else m
         if passed then
-          set (gs.set g { grp with winner := some k, pending := grp.pending - 1 })
+          settle
           return (some line, grp.members.filter (· != k))
+        -- An alternative the pool answered because no worker was left to take it says `checked: false`; one whose
+        -- worker died during its check does not, as a request's does not: the alternative may have ended it.
         let grp := { grp with pending := grp.pending - 1,
+                              checked := grp.checked ||
+                                (verdict?.bind fun j => (j.getObjValAs? Bool "checked").toOption) != some false,
                               undecided := grp.undecided || flag "timeout" || flag "canceled" || !conclusive }
         let grp := if ok then
             if grp.fallback.any (·.1 < pos) then grp else { grp with fallback := some (pos, line) }
           else
             let error := ((verdict?.bind fun j => (j.getObjValAs? (Array String) "errors").toOption).bind (·[0]?)).getD "failed"
             { grp with failures := grp.failures.push s!"alternative {pos}: {error}" }
-        set (gs.set g grp)
-        if grp.pending != 0 then return (none, #[])
+        if grp.pending != 0 then
+          set (gs.set g grp)
+          return (none, #[])
+        settle
         -- An alternative that passed only with `sorry` gives its verdict, undecided when another alternative was: that
         -- one might have passed (review-c29 D1, B295).
         if let some (_, line) := grp.fallback then
@@ -1856,13 +2397,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             | .ok j => (j.setObjVal! "timeout" (.bool true)).compress
             | .error _ => line
           return (some line, #[])
-        let line := (Json.mkObj [("id", .str grp.id), ("ok", .bool false), ("ms", .num 0),
-          ("alternative", .null), ("alternatives", .num grp.members.size), ("used_sorry", .bool false),
-          ("errors", .arr (grp.failures.map .str)), ("warnings", .arr #[]), ("decls", .arr #[]),
-          ("axioms", .arr #[]), ("bad_axioms", .arr #[]), ("declared_axiom", .bool false),
-          ("canceled", .bool false), ("timeout", .bool grp.undecided),
-          ("t_setup", .num 0), ("t_elab", .num 0), ("t_decls", .num 0), ("t_axioms", .num 0)]).compress
-        return (some line, #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
+        return (some (raceFailedLine grp.id grp.members.size grp.failures grp.undecided (unchecked := !grp.checked)), #[]) : Lean.Turbo.Engine.AtomicT (PersistentArray RaceGroup) IO (Option String × Array Nat))
       emitLine k text false conclusive
       if let some line := line? then printLine line
       for m in losers do cancelRequest m
@@ -1881,6 +2416,11 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           stray := (verdict?.bind fun j => (j.getObjValAs? Bool "stray").toOption).getD false
           verdict? := some (.obj (fields.erase "stray"))
           text := (Json.obj (fields.erase "stray")).compress
+      -- The worker's word that it ends after this answer (B154), the pool's alone too.
+      if let some (.obj fields) := verdict? then
+        if fields.contains "retiring" then
+          verdict? := some (.obj (fields.erase "retiring"))
+          text := (Json.obj (fields.erase "retiring")).compress
       if canceled then
         let ours ← cancelledRef.atomically (do return (← get).contains k : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Bool)
         -- A signal meant for another request stopped this one: it is checked again. The pool's own signal, for a
@@ -1921,7 +2461,10 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       -- A check stopped by a cancellation or a deadline says nothing of the same text sent again.
       let conclusive := checked && !(canceled || flag "timeout")
       match (← raceOf.get).find? k with
-      | some g => emitRace g k text verdict? conclusive
+      | some g =>
+        emitRace g k text verdict? conclusive
+        -- Answered, as each request is, once (B558).
+        raceOf.modify (·.erase k)
       | none => emitLine k text true conclusive
 
     -- The adaptive window's evidence: one answer in eight (by request index)
@@ -1951,16 +2494,27 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- worker can never block writing while the writer blocks writing requests.
     --
     -- Returns whether the worker died, and the indices this lane claimed but
-    -- could not get an answer for, which are still owed a result by someone.
+    -- could not get an answer for, which are still owed a result by someone, and
+    -- why the worker ended after an answer, if it did: its request left a task running (B154), or it had grown by more
+    -- than its memory budget (B804).
     -- A death need not leave any: with a window of 1 the request that killed
     -- the worker was its only one, and that one is already reported failed.
-    let runLane : Nat → Nat → IO (Bool × Array Nat) := fun lane wi => do
+    let runLane : Nat → Nat → IO (Bool × Array Nat × Option String × Nat) := fun lane wi => do
       -- `hs[wi]?`, not `hs[wi]!`: `IO.FS.Handle` has no `Inhabited` instance,
       -- so there is no panic value to fall back on.
-      let some (hw, hr) := (← hsRef.get)[wi]? | return (false, #[])
+      -- A worker that ended before it opened its fifos has none: its lane takes a spare, as for one that died (B894).
+      let some (hw, hr) := (← hsRef.get)[wi]? | return (deadAtStart.contains wi, #[], none, 0)
       -- Bounded: `send` blocks once `window` requests are outstanding.
       let inflight ← Lean.Turbo.Engine.Chan.new (cfg.fixedWindow?.getD 4)
       let orphans ← IO.mkRef (#[] : Array Nat)
+      -- The requests this lane holds (`held`): what is left when it returns, its orphans and any that an error lost, is
+      -- given back by its supervisor once the orphans are requeued, so that no other lane waits for them (B540).
+      let mine ← Lean.Turbo.Engine.Counter.new
+      -- `claim` counted it in `held` already.
+      let hold : IO Unit := mine.inc
+      let release : IO Unit := do mine.dec; held.dec
+      -- Set by the reader when the worker answers that it ends after that answer, to why (B154, B804).
+      let retired ← IO.mkRef (none : Option String)
       -- Raised by the reader when the worker's pipe closes; read by the writer
       -- both in `claim` and before every send, so a request claimed in the
       -- moment of death is handed back rather than written to a dead pipe.
@@ -2005,11 +2559,14 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
           match ← claim lane stop with
           | none => break
           | some k =>
+            hold
             if ← stop.get then
               requeue #[k]
+              release
               break
             if ← isDropped k then
               emit k (failJson ((← reqsRef.get).get! k).id "canceled" (canceled := true)) false
+              release
               continue
             -- Counted once claimed and kept, by the limit it was claimed under.
             if limit > 1 then piped := piped + 1 else single := single + 1
@@ -2020,7 +2577,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             -- the bounded channel and in-flight indices race with the reader.
             match (← inflight.send k).get with
             | .ok _ => pure ()
-            | .error e => IO.eprintln s!"[leaner] in-flight channel error: {e}"
+            | .error e => note s!"[leaner] in-flight channel error: {e}"
             outstanding.inc
             Lean.Turbo.ParallelBlocks.loadAdd 0 1 0
             let r := (← reqsRef.get).get! k
@@ -2057,8 +2614,9 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
             let ok ← try hw.putStr (line ++ "\n"); hw.flush; pure true
                      catch _ => pure false
             if !ok then break
-        -- Nothing more will be sent: end the worker's input now, so that a worker idle in the
-        -- batch's tail tears itself down while the last proofs run, not after them.
+        -- Nothing more will be sent: end the worker's input now. A lane gets here only once no lane holds a request,
+        -- since a request that a dying worker hands back must find a lane to take it (B540): a worker idle in the
+        -- batch's tail tears itself down after the last proofs, not while they run.
         try detachHandle hw catch _ => pure ()
         claimStats.atomically (modify fun (p, s) => (p + piped, s + single)
           : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO Unit)
@@ -2091,7 +2649,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 -- worker skipped a request. Answers are paired with requests by order, so nothing more from this
                 -- worker can be paired with its request: it is stopped, and this request and those behind it go to
                 -- another worker, as when a worker dies with requests outstanding.
-                IO.eprintln s!"[leaner] worker {wi} answered another request in place of {sent}; it is stopped"
+                note s!"[leaner] worker {wi} answered another request in place of {sent}; it is stopped"
                 dead := true
                 stop.set true
                 if let some pid := (← pidsRef.get)[wi]? then
@@ -2099,6 +2657,7 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                 tickets.poke
                 outstanding.poke
+                held.poke
                 orphans.modify (·.push k)
               else if resp.trimAscii.toString.isEmpty then
                 dead := true
@@ -2107,14 +2666,28 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
                 Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
                 tickets.poke
                 outstanding.poke
+                held.poke
                 -- A worker answers in the order it was sent, so the request the
                 -- reader is waiting on when the pipe closes is the one that
                 -- killed it. That one is reported failed; the requests still
                 -- outstanding behind it are not, and are retried elsewhere.
                 emit k (failJson ((← reqsRef.get).get! k).id "worker died (crash, timeout, or memory limit)") false
+                release
               else
                 emit k resp.trimAscii.toString true
+                release
                 answer := some resp
+                -- Its request left a task running (B154), or it has grown by more than its memory budget (B804), and
+                -- the worker ends now: what it was sent after that request goes to another worker, as when a worker
+                -- dies, but no request failed.
+                if let some why := retiringReason? resp then
+                  dead := true
+                  retired.set (some why)
+                  stop.set true
+                  Lean.Turbo.ParallelBlocks.loadClear (Lean.Turbo.ParallelBlocks.workerSlot wi)
+                  tickets.poke
+                  outstanding.poke
+                  held.poke
             -- Only now: the reader takes `k` off the channel before its answer
             -- arrives, and the worker is busy with it until then.
             outstanding.dec
@@ -2135,8 +2708,8 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
       for t in [writer, reader] do
         match ← IO.wait t with
         | .ok _ => pure ()
-        | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
-      return (← stop.get, ← orphans.get)
+        | .error e => note s!"[leaner] dispatch task failed: {e}"
+      return (← stop.get, ← orphans.get, ← retired.get, ← mine.get)
 
     -- One supervisor task per active worker. It runs its lane, and if the lane's
     -- worker died it pulls a spare out of reserve, hands any orphans back to the
@@ -2145,37 +2718,81 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
     -- ended the lane, and with one worker the rest of the batch went unanswered.
     -- Each death permanently resolves at least the request that caused it, and
     -- each takeover consumes a spare, so this terminates.
+    -- A worker that has ended, or a spare found dead, is forgotten: its pipes closed (by dropping their handles), its
+    -- fifos removed and its pid dropped. Each worker that ended kept two file descriptors open, so a pool that replaces
+    -- its workers for hours, as B804's memory budget makes it, ran out of them and could fork no more spares; and a
+    -- pid kept was killed when the output went away, by then perhaps another process's (B887).
+    let forget : Nat → IO Unit := fun wi => do
+      hsRef.modify (·.erase wi)
+      pidsRef.modify (·.erase wi)
+      for path in [s!"{cfg.scratch}/w{wi}.req", s!"{cfg.scratch}/w{wi}.res"] do
+        try IO.FS.removeFile path catch _ => pure ()
     let mut lanes := #[]
     for i in [0:n] do
       let lane ← IO.asTask (prio := Task.Priority.dedicated) do
         let mut wi := i
         repeat
           laneWorker.modify (·.set! i wi)
-          let (died, orphaned) ← runLane i wi
-          if !died then break
-          match ← takeSpare with
-          | some wi' =>
-            IO.eprintln s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+          let (died, orphaned, retiredWhy, left) ← runLane i wi
+          let retired := retiredWhy.isSome
+          if !died then
+            held.sub left
+            break
+          -- Not a crash: `takeSpare` gives the spare back to the budget before it claims the next one's fork, so
+          -- files that leave tasks running, and workers over their memory budget, do not use up the spares that
+          -- crashes need (B154, B804).
+          let mut taken ← takeSpare retired
+          -- A spare that died while it waited is passed over for the next free one: the first request sent to it was
+          -- blamed for its death (B538).
+          let mut dead := #[]
+          let mut forkFailed := false
+          repeat
+            let some (wi', j?) := taken | break
+            let (alive, failed) ← replenish wi' j?
+            if alive then
+              forkFailed := failed
+              break
+            dead := dead.push wi'
+            taken ← takeSpare false
+          match taken with
+          | some (wi', _) =>
+            -- The fork it claimed and the requests first, the log lines last: a line can wait on a full pipe, or fail
+            -- on a closed one, and the other lanes wait for the fork (B533).
             requeue orphaned
-            replenish wi'
+            held.sub left
+            for d in dead do note s!"[leaner] spare {d} had ended before it was needed; another takes its place"
+            if forkFailed then note s!"[leaner] spare {wi'} could not fork a replacement"
+            if let some why := retiredWhy then
+              note s!"[leaner] worker {wi} ended: {why}; spare {wi'} takes over, {orphaned.size} requests requeued"
+            else
+              note s!"[leaner] worker {wi} died; spare {wi'} takes over, {orphaned.size} requests requeued"
+            forget wi
+            for d in dead do forget d
             wi := wi'
           | none =>
-            -- Reserve exhausted. Report them rather than dropping them; the
-            -- sweep below would otherwise call them "not attempted", which is
-            -- true but says less about why.
-            IO.eprintln s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests failed"
-            for k in orphaned do
-              emit k (failJson ((← reqsRef.get).get! k).id "worker died and no spare was available" (unchecked := true)) false
+            -- Reserve exhausted. Nothing about the requests it held behind the one it ended on is known to be wrong:
+            -- they go to the other workers, those of a retiring worker as before. A dead worker's were answered `worker
+            -- died and no spare was available` while workers that could check them were left (B540); now only those
+            -- that no worker is left to take are, by the sweep below. The requests first, the log lines last, as above.
+            unless retired do
+              noSpareRef.atomically (modify (fun s => orphaned.foldl (·.insert ·) s)
+                : Lean.Turbo.Engine.AtomicT (PersistentHashSet Nat) IO Unit)
+            requeue orphaned
+            held.sub left
+            for d in dead do note s!"[leaner] spare {d} had ended before it was needed"
+            if let some why := retiredWhy then
+              note s!"[leaner] worker {wi} ended: {why}, and no spare was left; {orphaned.size} requests requeued"
+            else
+              note s!"[leaner] worker {wi} died with no spare left; {orphaned.size} requests requeued"
+            forget wi
+            for d in dead do forget d
             break
       lanes := lanes.push lane
 
     for t in lanes do
       match ← IO.wait t with
       | .ok _ => pure ()
-      | .error e => IO.eprintln s!"[leaner] dispatch task failed: {e}"
-    -- The reader ended before the lanes did: what it said is written before the pool goes on.
-    said.close
-    discard <| IO.wait sayer
+      | .error e => note s!"[leaner] dispatch task failed: {e}"
 
     if cfg.fixedWindow?.isNone then
       let (p, s) ← claimStats.atomically (get : Lean.Turbo.Engine.AtomicT (Nat × Nat) IO (Nat × Nat))
@@ -2183,35 +2800,86 @@ private def runBatchCore (cfg0 : Config) : IO Unit := do
 
     if dedupe && firstOf.size < reqs.size then
       IO.eprintln s!"[leaner] {reqs.size - firstOf.size} duplicate requests share the verdicts of {dupsOf.size} representatives"
-    if (← streamHits.get) > 0 then
-      IO.eprintln s!"[leaner] {← streamHits.get} streamed requests repeated an answered one and got its verdict"
-
     -- Guarantee one result per request even if every worker died. Through `emit`: a race whose alternatives
     -- were never attempted is answered under its own id, and a repeat waiting on such a request with it.
-    let reqs := (← reqsRef.get).toArray
+    -- A streaming pool's lanes end once its last worker is gone, while its reader may still be taking lines: a batch
+    -- the client sent, or the end of its input. The pool looks at its requests once more, under `readLock`, and from
+    -- that look on the reader answers each line it takes itself (`closing`), until the input ends or the reader has
+    -- waited `quietMs` for a line with nothing in hand (B898). While lines keep coming the pool answers them, a batch
+    -- however long; the Python client starts another pool once one answers that no worker checked a request.
+    let quietMs := 100
+    let noSpare ← noSpareRef.atomically get
     let mut dropped := 0
+    -- The wait for a line counts from here at the earliest: a client whose last request ended the last worker gets
+    -- its answer and has `quietMs` to send the next, which is answered `checked: false` (rev-m80 A1).
+    let reqs ← readLock.atomically (do
+      closing.set true
+      lastDoneAt.set (← IO.monoMsNow)
+      reqsRef.get : Lean.Turbo.Engine.AtomicT Unit IO (PersistentArray Req))
     for k in [0:reqs.size] do
       let done ← doneRef.atomically get
       unless done.contains k do
         dropped := dropped + 1
-        emit k (failJson reqs[k]!.id "not attempted (all workers exhausted)" (unchecked := true)) false
+        let why := if noSpare.contains k then "worker died and no spare was available"
+          else "not attempted (all workers exhausted)"
+        emit k (failJson (reqs.get! k).id why (unchecked := true)) false
+    let mut inputOpen := false
+    if streaming then
+      repeat
+        if ← inputEnded.get then break
+        if !(← readerBusy.get) && (← IO.monoMsNow) - (← lastDoneAt.get) ≥ quietMs then
+          -- The reader waits for a line: the pool ends here, unless the reader took one, handled one or reached the end
+          -- meanwhile (rev-m80 A2).
+          let ends ← readLock.atomically (do
+            if (← inputEnded.get) || (← readerBusy.get) then return false
+            if (← IO.monoMsNow) - (← lastDoneAt.get) < quietMs then return false
+            readStopped.set true
+            return true : Lean.Turbo.Engine.AtomicT Unit IO Bool)
+          if ends then
+            inputOpen := true
+            break
+        IO.sleep 5
+    -- What the reader said is written before the pool goes on: all of it.
+    said.close
+    discard <| IO.wait sayer
+    if (← streamHits.get) > 0 then
+      IO.eprintln s!"[leaner] {← streamHits.get} streamed requests repeated an answered one and got its verdict"
+    dropped := dropped + (← lateFailed.get)
     if dropped > 0 then
       IO.eprintln s!"[leaner] WARNING: {dropped} requests never attempted"
-    let inputOpen := streaming && !(← inputEnded.get)
     if inputOpen then
       IO.eprintln "[leaner] every worker is gone and no spare is left: the pool ends with its input still open"
+    let readError ← readFailed.get
+    if let some e := readError then
+      IO.eprintln s!"[leaner] reading the input stopped at an error: {e}"
     -- Either way the pool did not check what it was given, and its exit status says so: a batch too, whose
     -- other answers are all there.
-    if dropped > 0 || inputOpen then
+    if dropped > 0 || inputOpen || readError.isSome then
       exhaustedRef.set true
     for (_, (hw, _)) in (← hsRef.get) do
       try hw.flush catch _ => pure ()
 
   let tEnd ← IO.monoMsNow
   let elapsed := tEnd - tStart
-  let reqs := (← reqsRef.get).toArray
-  let rate := if elapsed == 0 then 0 else (reqs.size * 1000) / elapsed
-  IO.eprintln s!"[leaner] {reqs.size} checks in {elapsed} ms = {rate} checks/s (import excluded)"
+  let checks := (← reqsRef.get).size + (← lateChecks.get)
+  let rate := if elapsed == 0 then 0 else (checks * 1000) / elapsed
+  IO.eprintln s!"[leaner] {checks} checks in {elapsed} ms = {rate} checks/s (import excluded)"
+
+/-- A directory of this process's own inside `parent`, made by `mkdir`, which fails where the name is taken, so no two
+processes get the same one, whatever directory they were given (B545). -/
+private def privateDirIn (parent : String) : IO String := do
+  IO.FS.createDirAll parent
+  let pid ← IO.Process.getPID
+  for n in [0:1000] do
+    let dir := s!"{parent}/leaner-{pid}-{n}"
+    try
+      IO.FS.createDir dir
+      return dir
+    catch e =>
+      match e with
+      | .alreadyExists .. => pure ()
+      | _ => throw e
+  throw (IO.userError s!"no new directory could be made in {parent}")
 
 /-- Prewarmed contexts are scoped to this batch, including its forked workers. -/
 def runBatch (cfg : Config) : IO Unit := do
@@ -2246,18 +2914,29 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln "run `lean --turbo help` for usage"
       return 2
     | .ok cfg0 =>
-      let own := cfg0.scratch.isEmpty
-      -- Made for this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to
-      -- whoever ran first on the host, and the next user cannot write there.
-      let scratch ← if own then toString <$> IO.FS.createTempDir else pure cfg0.scratch
-      let cfg := { cfg0 with scratch, ownScratch := own }
+      -- A directory of this process's own, removed at its end. In the system's temporary directory it is made for
+      -- this user alone, under a name nobody can guess: a fixed directory in `/tmp` belongs to whoever ran first on
+      -- the host, and the next user cannot write there. With `--scratch DIR` it is made inside DIR (B545).
+      let scratch ← if cfg0.scratch.isEmpty then toString <$> IO.FS.createTempDir else privateDirIn cfg0.scratch
+      ownScratchDir scratch
+      let cfg := { cfg0 with scratch, ownScratch := true }
+      let hadChildren := ((← tryWaitAny) >>> 32).toUInt32 != 0xFFFFFFFF
+      let poolPid ← IO.Process.getPID
       -- Forked workers leave through `exitNow`, so only this process removes it.
       try runBatch cfg
+      catch e =>
+        if (← IO.Process.getPID) != poolPid then
+          try IO.eprintln s!"[leaner] a forked process ends: {e}" catch _ => pure ()
+        throw e
       finally
+        -- A forked process that comes back here ends at once: only the pool waits for its workers and removes its
+        -- scratch directory. One that an error brought back removed it, with every worker's fifos in it, and the pool
+        -- waited for ever in its open of a spare's (B895).
+        if (← IO.Process.getPID) != poolPid then exitNow 1
         let tWait ← IO.monoMsNow
-        if ← waitWorkers cfg.scratch then
+        if ← waitWorkers cfg.scratch hadChildren then
           IO.eprintln s!"[leaner] workers exited {(← IO.monoMsNow) - tWait} ms after the batch"
-        if own then try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
+        try IO.FS.removeDirAll cfg.scratch catch _ => pure ()
       if ← exhaustedRef.get then
         -- Not through `exit`, which waits for the read of the input a stream's reader is in.
         (← IO.getStdout).flush

@@ -101,4 +101,18 @@ def parseJson (s : String) : Except String Json :=
   | some why => .error why
   | none => Json.parse s
 
+/-- The budget a request gives under `key`: a natural number, also when written with a zero fraction, as
+`1500.0`. An absent field or `null` gives none. Anything else is an error, not an absent field: read as absent, it
+leaves the request without the limit its caller set. The engine and `leaner check` read a budget alike: `leaner
+check` read `1500.0`, as Python's `json` writes a float, as no deadline of the proof's own, and reported such a
+proof stopped at its deadline as one past `--deadline-ms` or `--timeout` (B579). -/
+def budgetField? (j : Json) (key : String) : Except String (Option Nat) :=
+  match j.getObjVal? key with
+  | .error _ | .ok .null => pure none
+  | .ok (.num ⟨mantissa, exponent⟩) =>
+    if 0 ≤ mantissa && exponent ≤ 20 && mantissa.toNat % 10 ^ exponent == 0 then
+      pure (some (mantissa.toNat / 10 ^ exponent))
+    else throw s!"`{key}` must be a natural number"
+  | .ok _ => throw s!"`{key}` must be a natural number"
+
 end Lean.Turbo

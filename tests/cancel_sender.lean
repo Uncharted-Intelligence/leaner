@@ -30,7 +30,9 @@ def worker (dir : System.FilePath) (rounds : Nat) : IO Unit := do
       IO.sleep 5
     -- Any further signal of the round lands before the flags are read.
     IO.sleep 300
-    IO.FS.writeFile (dir / s!"res{i}") s!"stray={← cancelStray}"
+    -- Whole before the canceller can read it: it reads the file once it exists, and found it empty (B959).
+    IO.FS.writeFile (dir / s!"res{i}.part") s!"stray={← cancelStray}"
+    IO.FS.rename (dir / s!"res{i}.part") (dir / s!"res{i}")
     cancelReset
 
 def sig (name : String) (pid : UInt32) : IO Unit := do

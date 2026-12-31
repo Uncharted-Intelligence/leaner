@@ -1,5 +1,5 @@
 diff --git a/src/Lean/Elab/BuiltinCommand.lean b/src/Lean/Elab/BuiltinCommand.lean
-index a996313..821ec7f 100644
+index a996313..3298b68 100644
 --- a/src/Lean/Elab/BuiltinCommand.lean
 +++ b/src/Lean/Elab/BuiltinCommand.lean
 @@ -2,6 +2,7 @@
@@ -41,8 +41,24 @@ index a996313..821ec7f 100644
      -- Remark: if we want to produce error messages when variables shadow existing ones, here is the place to do it.
      for binder in binders do
        let varUIds ← (← getBracketedBinderIds binder) |>.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+@@ -698,10 +705,15 @@ where
+   describeOptions (opts : Options) : CommandElabM (Option MessageData) := do
+     let mut lines : Array MessageData := #[]
+     let decls ← getOptionDecls
++    let forgotten ← forgottenOptionsRef.get
+     for (name, val) in opts do
+       -- `#guard_msgs` sets this option internally, we don't want it to end up in its output
+       if name == `Elab.async then
+         continue
++      -- Leaner: the options the checker sets in checked text's scopes, which do not know them (`forgetOptionDecls`):
++      -- Lean, which lacks them, shows nothing for them (B736).
++      if forgotten.contains name && !decls.contains name then
++        continue
+       let (isSet, isUnknown) :=
+         match decls.find? name with
+         | some decl => (decl.defValue != val, false)
 diff --git a/src/Lean/Elab/MutualDef.lean b/src/Lean/Elab/MutualDef.lean
-index 81f3d84..493c51a 100644
+index 81f3d84..2c75d4e 100644
 --- a/src/Lean/Elab/MutualDef.lean
 +++ b/src/Lean/Elab/MutualDef.lean
 @@ -2,6 +2,7 @@
@@ -165,20 +181,35 @@ index 81f3d84..493c51a 100644
    else
      go
  where
-@@ -1239,6 +1273,12 @@ where
+@@ -1239,6 +1273,27 @@ where
            -- holes in theorem types is not a fatal error, but it does make parallelism impossible
            !headers[0]!.type.hasMVar then
          elabAsync headers[0]! view declId
 +      -- Leaner: where `lean` elaborates the proof in a task (`Elab.async` on, as `lean` sets it for a file) and the
 +      -- checker, which leaves `Elab.async` unset, elaborates it here, the kernel's heartbeat count starts at 0 for it, as
-+      -- in that task: the kernel's checks of what the proof adds at once count on from there (B341).
++      -- in that task: the kernel's checks of what the proof adds at once count on from there (B341). That task has
++      -- an info state of its own, which starts with info trees whatever the commands before it did: the command goes
++      -- on with its own after the proof, and the proof has them where the checker does not leave them out
++      -- (`Turbo.infoTreesLeftOut`), as where the checked text may read them. Their node then takes the place of the
++      -- hole that `lean` leaves for them in the command's trees, which it leaves whether or not the command has info
++      -- trees (B937).
 +      else if (← Turbo.kernelDeferredRef.get) && (← getOptions).getBool `Elab.async true && view.kind.isTheorem &&
 +          !deprecated.oldSectionVars.get (← getOptions) && !headers[0]!.type.hasMVar then
-+        Turbo.withFreshKernelCount (elabSync headers)
++        let info ← getInfoState
++        if info.enabled || (← Turbo.infoTreesLeftOut) then
++          try Turbo.withFreshKernelCount (elabSync headers)
++          finally modifyInfoState ({ · with enabled := info.enabled })
++        else
++          modifyInfoState fun _ => {}
++          try Turbo.withFreshKernelCount (elabSync headers)
++          finally
++            let body := .ofCustomInfo { stx := headers[0]!.value, value := .mk (α := AsyncBodyInfo) {} }
++            let tree := .context (.commandCtx (← CommandContextInfo.save)) <| .node body (← getInfoTrees)
++            modifyInfoState fun _ => { info with trees := info.trees.push tree }
        else elabSync headers
      else elabSync headers
  
-@@ -1310,6 +1350,15 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1310,6 +1365,15 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        lazyAssignment := s.lazyAssignment.insert infoHole <| infoPromise.resultD default
      }
  
@@ -194,7 +225,7 @@ index 81f3d84..493c51a 100644
      -- now start new thread for body elaboration, then nested thread for kernel checking
      let cancelTk ← IO.CancelToken.new
      let act ←
-@@ -1318,7 +1367,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1318,7 +1382,7 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        withDeprecationContextFromAttrs oldAttrs do
        withDeclName header.declName do
        wrapAsyncAsSnapshot (desc := s!"elaborating proof of {declId.declName}")
@@ -203,7 +234,7 @@ index 81f3d84..493c51a 100644
        setEnv async.asyncEnv
        try
          finishElab #[header]
-@@ -1331,6 +1380,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
+@@ -1331,6 +1395,31 @@ this warning can be disabled with `set_option warn.classDefReducibility false`."
        async.commitConst (← getEnv)
        processDeriving #[header]
        async.commitCheckEnv (← getEnv)
@@ -235,7 +266,7 @@ index 81f3d84..493c51a 100644
      Core.logSnapshotTask { stx? := none, task := (← BaseIO.asTask (act ())), cancelTk? := cancelTk }
      -- Also add explicit snapshot task for showing progress of kernel checking; `addDecl` does not
      -- do this by default
-@@ -1515,6 +1589,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
+@@ -1515,6 +1604,24 @@ private def logGoalsAccomplishedSnapshotTask (views : Array DefView)
  end Term
  namespace Command
  
@@ -260,7 +291,7 @@ index 81f3d84..493c51a 100644
  def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
    let opts ← getOptions
    let headerPromises ← ds.mapM fun _ => IO.Promise.new
-@@ -1543,7 +1635,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1543,7 +1650,8 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
            guard reusedAllHeaders
            let old ← snap.old?
            -- blocking wait, `HeadersParsedSnapshot` (and hopefully others) should be quick
@@ -270,7 +301,7 @@ index 81f3d84..493c51a 100644
            let oldParsed ← old.defs[i]?
            guard <| fullHeaderRef.eqWithInfoAndTraceReuse opts oldParsed.fullHeaderRef
            -- no syntax guard to store, we already did the necessary checks
-@@ -1559,16 +1652,59 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
+@@ -1559,16 +1667,59 @@ def elabMutualDef (ds : Array Syntax) : CommandElabM Unit := do
        }
        reusedAllHeaders := reusedAllHeaders && view.headerSnap?.any (·.old?.isSome)
      views := views.push view
@@ -927,7 +958,7 @@ index e0d86f6..01913ab 100644
  /-- Data structure recording a potential rewrite to report from the `rw?` tactic. -/
  structure RewriteResult where
 diff --git a/src/Lean/Meta/Tactic/SolveByElim.lean b/src/Lean/Meta/Tactic/SolveByElim.lean
-index 0eb142e..c2148da 100644
+index 0eb142e..e484460 100644
 --- a/src/Lean/Meta/Tactic/SolveByElim.lean
 +++ b/src/Lean/Meta/Tactic/SolveByElim.lean
 @@ -2,17 +2,21 @@
@@ -1125,7 +1156,7 @@ index 0eb142e..c2148da 100644
 +private def keepsEffects (before : ElabEffects) : MetaM Bool := withoutHeartbeats do
 +  let now ← elabEffects
 +  if sameEffectObjects before now then return true
-+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return false
++  unless (← getOptions).natNeZero Options.sharedScopeName do return false
 +  return sameEffectObjects { before with env := now.env } now && sameMemoEnv before.env now.env
 +
 +/-- Whether the elaborations so far in this `TermElabM.run'` left no synthetic metavariable to synthesize and no
@@ -1185,7 +1216,7 @@ index 0eb142e..c2148da 100644
 +private def contextLemmas (cache : ContextCache) (cfg : SolveByElimConfig) (g : MVarId)
 +    (lemmas : List (TermElabM Expr)) (ctx : SolveByElimConfig → TermElabM (List Expr)) :
 +    MetaM (List Expr) := g.withContext do
-+  unless (← getOptions).natNeZero `synthInstance.sharedScope do return ← elabContextLemmas cfg g lemmas ctx
++  unless (← getOptions).natNeZero Options.sharedScopeName do return ← elabContextLemmas cfg g lemmas ctx
 +  if (← getThe Core.State).infoState.enabled then return ← elabContextLemmas cfg g lemmas ctx
 +  -- A goal served from the cache elaborates nothing, and a trace (`Elab.step`) or diagnostics report on the
 +  -- elaboration: such a run elaborates the lemmas at every goal, as Lean does (B275).

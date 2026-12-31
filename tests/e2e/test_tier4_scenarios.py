@@ -866,7 +866,7 @@ def test_t4_scenario4_multi_version_verification_and_ir_abi(
         )
         assert abi.returncode == 0, abi.stdout + abi.stderr
         assert "declarations in both" in abi.stdout
-        assert "0 removed, 0 changed" in abi.stdout
+        assert "0 removed (0 reduced-arity versions), 0 changed" in abi.stdout
         assert not re.search(r"\b0 new\b", abi.stdout)
         checked_abi += 1
 

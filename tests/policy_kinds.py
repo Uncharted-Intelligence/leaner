@@ -22,14 +22,15 @@ POLICY = Path(__file__).resolve().parents[1] / "compiler/src/Lean/Turbo/Policy.l
 # Defined by Mathlib or one of its dependencies (Batteries, Qq, ProofWidgets, Plausible, LeanSearchClient), not by
 # Lean: they exist only when Mathlib is imported.
 LIBRARY_KINDS = {
-    "Batteries.Tactic.Lemma.lemmaCmd", "CategoryTheory.sorryIfSorry", "Inclusion.dyadicInterval", "Inclusion.inclusion",
+    "Batteries.Tactic.Lemma.lemmaCmd", "Batteries.Tactic.squeezeScope", "CategoryTheory.sorryIfSorry", "Inclusion.dyadicInterval", "Inclusion.inclusion",
     "LeanSearchClient.just_loogle_tactic", "LeanSearchClient.leansearch_search_tactic",
     "LeanSearchClient.leansearch_search_term", "LeanSearchClient.loogle_tactic", "LeanSearchClient.loogle_term",
     "LeanSearchClient.search_tactic", "LeanSearchClient.search_term", "LeanSearchClient.statesearch_search_tactic",
     "Lean.Parser.Tactic.trace", "Mathlib.Meta.eval_expr", "Mathlib.Tactic.Conv.convRun_conv_", "Mathlib.Tactic.ExtractGoal.extractGoal",
     "Mathlib.Tactic.Find.tacticFind", "Mathlib.Tactic.Hint.hintStx", "Mathlib.Tactic.LibrarySearch.observe",
     "Mathlib.Tactic.Polyrith.«tacticPolyrithOnly[_]»", "Mathlib.Tactic.Sat.termFrom_lrat___",
-    "Mathlib.Tactic.Says.says", "Mathlib.Tactic.successIfFailWithMsg", "ProofWidgets.withPanelWidgetsTacticStx",
+    "Mathlib.Tactic.Says.says", "Mathlib.Tactic.convTry_this__", "Mathlib.Tactic.successIfFailWithMsg",
+    "Mathlib.Tactic.tacticTry_this__", "ProofWidgets.withPanelWidgetsTacticStx",
     "Qq.termBy_elabq_", "Qq.«tacticRun_tacq_=>_»", "Real.«tacticPi_lower_bound[_,,]»",
     "Real.«tacticPi_upper_bound[_,,]»", "commandSudoSet_option___", "lemma", "plausibleSyntax",
     "tacticSleep_heartbeats_", "termSudoSet_option___In_",

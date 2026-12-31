@@ -289,6 +289,35 @@ private def reduceQuotRec (recVal  : QuotVal) (recArgs : Array Expr) (failK : Un
   | _             => failK ()
 
 -- ===========================
+/-! # Native reduction -/
+-- ===========================
+
+/-- What the functions below answer about `e`, found natively (`library/weak_head.h`): the very term that they return,
+`.bvar 1` for `none`, or `.bvar 0` where they are to find it, as the answer takes more than reading what the imports
+declare: a constant that the run declared, a type to infer, terms to unify, an instance to find, something to log.
+`op`: 0 `whnfCore`, 1 `whnfCore` as the unifier asks, 2 `whnf`, 3 `unfoldDefinition?`, 4 `unfoldProjInst?`,
+5 `getStuckMVar?`. `zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are
+recorded. -/
+@[extern "lean_turbo_reduce"]
+private opaque reduceNative (e : @& Expr) (op zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
+    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) :
+    BaseIO Expr
+
+/-- `found` of what `reduceNative` answers about `e` in the current context, or `k`, Lean's function, where it is to
+find the answer, or where `asks` is false. Nothing is allocated on the way to `k`, not even a result of `MetaM`, so that
+a run that is answered nothing natively counts Lean's heartbeats. -/
+@[inline] def _root_.Lean.Turbo.reduceOr (op : UInt8) (e : Expr) (found : Expr → α) (k : MetaM α) (asks := true) :
+    MetaM α := fun ctx s cctx cs => do
+  -- The bootstrap compiler interprets this function, without the native code.
+  if !asks || Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then k ctx s cctx cs
+  else
+    let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
+      else if ctx.zetaDeltaSet.isEmpty then 0 else 1
+    let r ← reduceNative e op zetaDelta ctx.nativeConfigKey ctx.lctx s cs cctx.options cctx.currRecDepth
+      cctx.maxRecDepth
+    if r matches .bvar 0 then k ctx s cctx cs else return found r
+
+-- ===========================
 /-! # Helper function for extracting "stuck term" -/
 -- ===========================
 
@@ -320,7 +349,8 @@ mutual
     | _             => return none
 
   /-- Return `some (Expr.mvar mvarId)` if metavariable `mvarId` is blocking reduction. -/
-  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) := do
+  partial def getStuckMVar? (e : Expr) : MetaM (Option MVarId) :=
+    Lean.Turbo.reduceOr 5 e (fun r => if let .mvar mvarId := r then some mvarId else none) do
     match e with
     | .mdata _ e  => getStuckMVar? e
     | .proj _ _ e => getStuckMVar? (← whnf e)
@@ -407,6 +437,7 @@ end
           return e
       if (← read).trackZetaDelta then
         addZetaDeltaFVarId fvarId
+      noteDeclRead (← getOptions) decl (← getMCtx)
       whnfEasyCases v k
     | _ => return e
   | .mvar mvarId   =>
@@ -620,7 +651,7 @@ Apply beta-reduction, zeta-reduction (i.e., unfold let local-decls), iota-reduct
 expand let-expressions, expand assigned meta-variables, unfold aux declarations.
 -/
 partial def whnfCore (e : Expr) : MetaM Expr :=
-  go e
+  Lean.Turbo.reduceOr 0 e id (go e)
 where
   go (e : Expr) : MetaM Expr := do
     whnfEasyCases e fun e => do
@@ -764,7 +795,8 @@ For example, given `a b : Nat`, the term `a ≤ b` is `LE.le Nat instLENat a b`.
 Unfolding the class field `LE.le` gives `instLENat.1 a b`. This method goes further and
 reduces the instance projection to return `Nat.le a b`.
 -/
-partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) := do
+partial def unfoldProjInst? (e : Expr) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 4 e (fun r => if r matches .bvar _ then none else some r) do
   let f := e.getAppFn
   let .const declName us := f | return none
   unless (← isProjInst declName) do return none
@@ -838,11 +870,9 @@ private def unfoldDefault (fInfo : ConstantInfo) (us : List Level) (e : Expr) : 
     return none
 
 mutual
-  /--
-  Unfold definition using "smart unfolding" if possible.
-  If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
-  -/
-  partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
+  /-- Lean's `unfoldDefinition?`, apart from the question to the native code, with which one of its paths would count a
+  heartbeat more. -/
+  private partial def unfoldDefinitionByLean? (e : Expr) (ignoreTransparency : Bool) : MetaM (Option Expr) :=
     match e with
     | .app f _ =>
       matchConstAux (ignoreTransparency := ignoreTransparency) f.getAppFn (fun _ => unfoldProjInstWhenInstances? e) fun fInfo fLvls => do
@@ -930,6 +960,14 @@ mutual
     | _ => return none
 end
 
+/--
+Unfold definition using "smart unfolding" if possible.
+If `ignoreTransparency = true`, then the definition is unfolded even if the transparency setting does not allow it.
+-/
+partial def unfoldDefinition? (e : Expr) (ignoreTransparency := false) : MetaM (Option Expr) :=
+  Lean.Turbo.reduceOr 3 e (fun r => if r matches .bvar _ then none else some r) (asks := !ignoreTransparency) <|
+    unfoldDefinitionByLean? e ignoreTransparency
+
 def unfoldDefinition (e : Expr) : MetaM Expr := do
   let some e ← unfoldDefinition? e | throwError "failed to unfold definition{indentExpr e}"
   return e
@@ -1000,7 +1038,9 @@ def reduceBinNatOp (f : Nat → Nat → Nat) (a b : Expr) : MetaM (Option Expr) 
 def reducePow (a b : Expr) : MetaM (Option Expr) :=
   withNatValue a fun a =>
   withNatValue b fun b => OptionT.run do
-  guard (← checkExponent b)
+  unless ← checkExponent b do
+    noteRefusedPower
+    failure
   trace[Meta.isDefEq.whnf.reduceBinOp] "{a} ^ {b}"
   return mkRawNatLit <| a ^ b
 
@@ -1054,7 +1094,10 @@ def reduceNat? (e : Expr) : MetaM (Option Expr) :=
 private def cache (useCache : Bool) (e r : Expr) : MetaM Expr := do
   if useCache then
     let key ← mkExprConfigCacheKey e
+    -- Leaner: what it was written under (`noteCacheWriting`, B733).
+    noteCacheWriting 3
     modify fun s => { s with cache.whnf := s.cache.whnf.insert key r }
+    noteCacheWritten 3
   return r
 
 private unsafe def sameObjectUnsafe {α : Type} (a b : α) : Bool := ptrEq a b
@@ -1079,6 +1122,8 @@ private structure OpenWhnfCache where
   size : Nat := 0
 
 private builtin_initialize openWhnfCacheRef : IO.Ref (Option OpenWhnfCache) ← IO.mkRef none
+
+builtin_initialize Turbo.beforeRegionsFreed do openWhnfCacheRef.set none
 
 register_builtin_option whnf.openTermCache : Bool := {
   defValue := false
@@ -1117,7 +1162,10 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
   let useCache ← useWHNFCache e
   if useCache then
     if let some r ← cached? true e then return r
-    return ← cache true e (← k)
+    let asked ← instancesAsked
+    let r ← cache true e (← k)
+    noteCacheAsked 3 asked
+    return r
   unless ← useOpenWhnfCache e do return ← k
   let key ← mkExprConfigCacheKey e
   if let some c ← openWhnfCacheRef.get then
@@ -1138,7 +1186,7 @@ private def withWhnfCache (e : Expr) (k : MetaM Expr) : MetaM Expr := do
 set_option compiler.ignoreBorrowAnnotation true in
 @[export lean_whnf]
 partial def whnfImp (e : Expr) : MetaM Expr :=
-  withIncRecDepth <| whnfEasyCases e fun e => do
+  Lean.Turbo.reduceOr 2 e id <| withIncRecDepth <| whnfEasyCases e fun e => do
     withWhnfCache e do
       withTraceNode `Meta.whnf (fun _ => return m!"Non-easy whnf: {e}") do
         checkSystem "whnf"

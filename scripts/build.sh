@@ -71,6 +71,8 @@ fi
 # is a wrong invocation, not a plain build.
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || { printf '%s\n' "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE" >&2; exit 2; }
+  # The compiler reads it from each object's build directory: a path relative to here named nothing there (B913).
+  LEANER_PGO_PROFILE=$(cd "$(dirname "$LEANER_PGO_PROFILE")" && pwd -P)/$(basename "$LEANER_PGO_PROFILE")
   cxx_flags+="${cxx_flags:+ }-fprofile-use=$LEANER_PGO_PROFILE"
 else
   pgo_flags=$("$tool_dir/scripts/pgo-flags.sh" "$tool_dir/compiler/build/release" "$tool_dir/compiler/src")

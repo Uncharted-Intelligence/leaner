@@ -705,9 +705,14 @@ where
   describeOptions (opts : Options) : CommandElabM (Option MessageData) := do
     let mut lines : Array MessageData := #[]
     let decls ← getOptionDecls
+    let forgotten ← forgottenOptionsRef.get
     for (name, val) in opts do
       -- `#guard_msgs` sets this option internally, we don't want it to end up in its output
       if name == `Elab.async then
+        continue
+      -- Leaner: the options the checker sets in checked text's scopes, which do not know them (`forgetOptionDecls`):
+      -- Lean, which lacks them, shows nothing for them (B736).
+      if forgotten.contains name && !decls.contains name then
         continue
       let (isSet, isUnknown) :=
         match decls.find? name with

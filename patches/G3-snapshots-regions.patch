@@ -1,3 +1,52 @@
+diff --git a/src/Lean/Attributes.lean b/src/Lean/Attributes.lean
+index 0dc4a00..83f2d0c 100644
+--- a/src/Lean/Attributes.lean
++++ b/src/Lean/Attributes.lean
+@@ -226,7 +226,17 @@ def setTag  [Monad m] [MonadError m] [MonadEnv m] (attr : TagAttribute) (decl :
+     throwAttrNotInAsyncCtx attr.attr.name decl env.asyncPrefix?
+   modifyEnv fun env => attr.ext.addEntry (asyncDecl := decl) env decl
+ 
+-def hasTag (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++/-- Leaner (S212, B788): the compiled code of `hasTag`, reached through `l_Lean_TagAttribute_hasTag`
++(`library/used_constants.cpp`), which passes the arguments as stock's compiled `hasTag` takes them: the module's
++entries are searched through `Kernel.importedNamesContain`. `hasTag` keeps stock's definition, which the kernel and the
++elaborator see. -/
++private def hasTagImported (attr : TagAttribute) (env : Environment) (decl : Name) : Bool :=
++  match env.getModuleIdxFor? decl with
++  | some modIdx => Kernel.importedNamesContain (attr.ext.getModuleEntries env modIdx) decl
++  | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
++
++@[extern "l_Lean_TagAttribute_hasTag"]
++def hasTag (attr : @& TagAttribute) (env : Environment) (decl : Name) : Bool :=
+   match env.getModuleIdxFor? decl with
+   | some modIdx => (attr.ext.getModuleEntries env modIdx).binSearchContains decl Name.quickLt
+   | none        => (attr.ext.getState (asyncDecl := decl) env).contains decl
+diff --git a/src/Lean/AuxRecursor.lean b/src/Lean/AuxRecursor.lean
+index b906750..f692ec5 100644
+--- a/src/Lean/AuxRecursor.lean
++++ b/src/Lean/AuxRecursor.lean
+@@ -28,6 +28,21 @@ builtin_initialize auxRecExt : TagDeclarationExtension ← mkTagDeclarationExten
+ def markAuxRecursor (env : Environment) (declName : Name) : Environment :=
+   auxRecExt.tag env declName
+ 
++/-- Leaner (S247b): the compiled code of `isAuxRecursor`, under the C name of stock's function: the module's entries of
++`auxRecExt` are searched through `Kernel.importedNamesContain` (S212), where `TagDeclarationExtension.isTagged`, whose
++compiled code is stock's (B788), bisects them. `isAuxRecursor` keeps stock's definition, which the kernel and the
++elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_isAuxRecursor]
++private def isAuxRecursorImported (env : Environment) (declName : Name) : Bool :=
++  (match env.getModuleIdxFor? declName with
++    | some modIdx => Kernel.importedNamesContain (auxRecExt.getModuleEntries env modIdx) declName
++    | none => (auxRecExt.getState (asyncMode := auxRecExt.toEnvExtension.asyncMode) (asyncDecl := declName) env).contains
++        declName)
++  || declName == ``Eq.ndrec
++  || declName == ``Eq.ndrec_symm
++  || declName == ``Eq.ndrecOn
++
++@[extern "l_Lean_isAuxRecursor"]
+ def isAuxRecursor (env : Environment) (declName : Name) : Bool :=
+   auxRecExt.isTagged env declName
+   -- TODO: use `markAuxRecursor` when they are defined
 diff --git a/src/Lean/CompactedRegion.lean b/src/Lean/CompactedRegion.lean
 index 4fc00fa..cb1d7ba 100644
 --- a/src/Lean/CompactedRegion.lean
@@ -44,8 +93,107 @@ index 4fc00fa..cb1d7ba 100644
 +    (depRegions : @& Array CompactedRegion) : IO (α × CompactedRegion)
 +
  end Lean
+diff --git a/src/Lean/Compiler/LCNF/PhaseExt.lean b/src/Lean/Compiler/LCNF/PhaseExt.lean
+index 1c0e61d..b98b9a0 100644
+--- a/src/Lean/Compiler/LCNF/PhaseExt.lean
++++ b/src/Lean/Compiler/LCNF/PhaseExt.lean
+@@ -8,6 +8,7 @@ module
+ prelude
+ public import Lean.Compiler.LCNF.PassManager
+ public import Lean.Compiler.LCNF.PublicDeclsExt
++import Lean.Compiler.ModPkgExt
+ 
+ public section
+ 
+@@ -150,6 +151,71 @@ def mkSigDeclExt (phase : Phase) (name : Name := by exact decl_name%) :
+ 
+ builtin_initialize impureSigExt : SigExt .impure ← mkSigDeclExt .impure
+ 
++/-!
++Leaner: what a module that Leaner's `lean` compiles for a package may copy from the modules it imports. Stock Lean
++reads the `.olean` and `.ir` files that Leaner writes (they carry the same version), so the code in them may call only
++declarations that stock Lean has. Some of Lean's own functions call, in Leaner, declarations that exist only in
++Leaner (`Lean.Turbo.*` and `leanerOnlyDecls`); inlining or specializing one of them into another module copies those
++calls into that module's code, which stock Lean then cannot run ("unknown declaration"). A module of a package
++therefore sees such an imported function as opaque, as a module under the module system sees a function whose body is
++not exported, and calls it by its name, which stock Lean has; nor does it reuse a specialization that an imported
++module made (`Specialize.findSpecCache?`). Lake compiles every module of a package, in a build and in the editor, with
++the package's id (`Environment.getModulePackage?`); Lean's own packages, which only the toolchain they belong to runs,
++have none. Any other file, such as one `lean FILE` compiles or a proof Leaner checks, is compiled by the rules stock Lean
++compiles by, with the specializations its imports made (B458), and its code may call declarations that only Leaner has.
++`scripts/check-ir-abi.py` checks, against stock Lean, that no other imported body that a module of a package can copy
++calls a declaration stock Lean lacks.
++-/
++
++/-- Leaner: declarations that exist only in Leaner and that Lean's own functions call, besides `Lean.Turbo.*`
++(`callsLeanerOnly`). A name covers its compiler-made variants, such as `f._redArg` and `f._lam_0`. -/
++private def leanerOnlyDecls : NameSet :=
++  ({} : NameSet)
++  |>.insert `Lean.Meta.saveStateUncounted
++  |>.insert `Lean.Elab.Term.narrowOldTacSnap
++  |>.insert `Lean.Options.natNeZero
++  |>.insert `Lake.Job.taskPrio
++  |>.insert (mkPrivateNameCore `Lean.MetavarContext `Lean.instantiateMVarsCoreFast)
++  |>.insert (mkPrivateNameCore `Lean.Environment `Lean.Environment.turboHold)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.aliasForMemos)
++  |>.insert (mkPrivateNameCore `Lean.ExtraModUses `Lean.extraModUses.record)
++  |>.insert `Lean.Meta.noteCachePutBack
++  |>.insert `Lean.Meta.noteCountedRead
++  |>.insert `Lean.Meta.readCounts
++
++/-- Leaner: whether `declName`, or the declaration of which it is a compiler-made variant, exists only in Leaner. -/
++private def isLeanerOnlyDecl (declName : Name) : Bool :=
++  (`Lean.Turbo).isPrefixOf declName || go declName
++where
++  go : Name → Bool
++    | .anonymous => false
++    | n@(.str p _) | n@(.num p _) => leanerOnlyDecls.contains n || go p
++
++/-- Leaner: whether `code` calls a declaration that exists only in Leaner (`isLeanerOnlyDecl`). -/
++private partial def callsLeanerOnly (code : Code .pure) : Bool :=
++  match code with
++  | .let decl k =>
++    (match decl.value with
++     | .const n .. => isLeanerOnlyDecl n
++     | _ => false) || callsLeanerOnly k
++  | .fun decl k _ | .jp decl k => callsLeanerOnly decl.value || callsLeanerOnly k
++  | .cases c => c.alts.any fun alt => callsLeanerOnly alt.getCode
++  | _ => false
++
++/-- Leaner: `decl?` as the module of `env` sees it: opaque if the module is one of a package, the declaration is
++imported, and its body calls a declaration that exists only in Leaner (see above). -/
++private def hideLeanerCalls (env : Environment) (decl? : Option (Decl .pure)) : Option (Decl .pure) :=
++  match decl? with
++  | some decl =>
++    match decl.value with
++    | .code code =>
++      if env.getModulePackage?.isSome && (env.getModuleIdxFor? decl.name).isSome && callsLeanerOnly code then
++        some { decl with value := .extern { entries := [.opaque] } }
++      else
++        decl?
++    | .extern .. => decl?
++  | none => none
++
+ def getDeclCore? (env : Environment) (ext : DeclExt pu) (declName : Name) : Option (Decl pu) :=
+   findExtEntry? env ext declName findDeclAtSorted? (·.find?)
+ 
+@@ -157,10 +223,12 @@ def getSigCore? (env : Environment) (ext : SigExt pu) (declName : Name) : Option
+   findExtEntry? env ext declName findSigAtSorted? (·.find?)
+ 
+ def getBaseDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) baseExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env baseExt declName)
+ 
+ def getMonoDecl? (declName : Name) : CoreM (Option (Decl .pure)) := do
+-  return getDeclCore? (← getEnv) monoExt declName
++  let env ← getEnv
++  return hideLeanerCalls env (getDeclCore? env monoExt declName)
+ 
+ def getLocalImpureDecl? (declName : Name) : CoreM (Option (Decl .impure)) := do
+   return impureExt.getState (← getEnv) |>.find? declName
 diff --git a/src/Lean/Compiler/LCNF/Specialize.lean b/src/Lean/Compiler/LCNF/Specialize.lean
-index 6499b80..70f20ca 100644
+index 6499b80..36204ba 100644
 --- a/src/Lean/Compiler/LCNF/Specialize.lean
 +++ b/src/Lean/Compiler/LCNF/Specialize.lean
 @@ -2,6 +2,7 @@
@@ -56,7 +204,12 @@ index 6499b80..70f20ca 100644
  -/
  module
  prelude
-@@ -17,20 +18,66 @@ import Init.Omega
+@@ -13,36 +14,96 @@ import Lean.Compiler.LCNF.ToExpr
+ import Lean.Compiler.LCNF.Level
+ import Lean.Compiler.LCNF.Closure
+ import Lean.Meta.Transform
++import Lean.Compiler.ModPkgExt
+ import Init.Omega
  namespace Lean.Compiler.LCNF
  namespace Specialize
  
@@ -126,8 +279,36 @@ index 6499b80..70f20ca 100644
      exportEntriesFnEx? := some fun _ _ entries =>
        { exported := #[], server := #[], «private» := entries.toArray }
      asyncMode     := .sync
++    -- Leaner: an entry made elsewhere for this module is kept unless this module has one for its key; an imported
++    -- one does not count, as a module of a package reuses none (`findSpecCache?`).
+     replay?       := some <| SimplePersistentEnvExtension.replayOfFilter
+-      (!·.contains ·.key) addEntry
++      (!·.current.contains ·.key) addEntry
+   }
+ 
+ public def cacheSpec (key : Expr) (declName : Name) : CoreM Unit :=
+   modifyEnv fun env => specCacheExt.addEntry env { key, declName }
+ 
+-public def findSpecCache? (key : Expr) : CoreM (Option Name) :=
+-  return specCacheExt.getState (← getEnv) |>.find? key
++/--
++The specialization for `key` that this module or one it imports already made. Leaner: a module of a package reuses only
++its own, as a module under the module system, which imports no entry of this cache. Reusing another would make the
++module's code call it by name, and the specializations that Lean's own modules make in Leaner are not all those that
++they make in stock Lean, which runs the code of the modules Leaner compiles for a package: Leaner changed some of the
++functions that make them (see `hideLeanerCalls`, `PhaseExt.lean`).
++-/
++public def findSpecCache? (key : Expr) : CoreM (Option Name) := do
++  let env ← getEnv
++  let cache := specCacheExt.getState env
++  if env.getModulePackage?.isSome then
++    return cache.current.find? key
++  return cache.find? key
+ 
+ structure Context where
+   /--
 diff --git a/src/Lean/Elab/Frontend.lean b/src/Lean/Elab/Frontend.lean
-index 8ec4fec..d6ff221 100644
+index 8ec4fec..fcd5c40 100644
 --- a/src/Lean/Elab/Frontend.lean
 +++ b/src/Lean/Elab/Frontend.lean
 @@ -2,6 +2,7 @@
@@ -250,7 +431,7 @@ index 8ec4fec..d6ff221 100644
          regions := regions ++ (← readModuleArtifactRegions moduleArts[i]!)
          i := i + numWorkers
        return regions))
-@@ -226,7 +293,56 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
+@@ -226,7 +293,62 @@ private unsafe def loadIncrSnapshot (fname : System.FilePath) :
      depRegions := depRegions ++ (← IO.ofExcept t.get)
    -- The snapshot region itself references every loaded dep region.
    let (data, _region) ← CompactedRegion.read (α := IncrSnapshot) fname depRegions
@@ -270,7 +451,13 @@ index 8ec4fec..d6ff221 100644
 +  let groups := deps.artifacts.flatMap fun a =>
 +    #[a.oleanParts.map (·.toString), a.irParts.map (·.toString)].filter (!·.isEmpty)
 +  packSnapshotImage image.toString snapshot.toString groups
-+  IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  -- The image is in place now: one whose stamps cannot be written is no snapshot to load, and goes with them, the
++  -- error standing (Leaner: B678).
++  try IO.FS.writeFile (image.addExtension "deps") (toJson { image := true : IncrDeps }).compress
++  catch e =>
++    for f in [image, image.addExtension "deps"] do
++      try IO.FS.removeFile f catch _ => pure ()
++    throw e
 +  IO.FS.removeFile snapshot
 +  IO.FS.removeFile (snapshot.addExtension "deps")
 +
@@ -308,7 +495,7 @@ index 8ec4fec..d6ff221 100644
  
  /--
  Resolves every `SnapshotTask.cancelTk?` reachable from the given snapshot tree so that the
-@@ -312,26 +428,12 @@ def runFrontend
+@@ -312,26 +434,12 @@ def runFrontend
          mainModuleName, opts, trustLevel, plugins
        }
    let old? ← incrLoadFileName?.mapM fun incrFile => do
@@ -338,7 +525,7 @@ index 8ec4fec..d6ff221 100644
    let processor := Language.Lean.process
    let snap ← processor setup old? ctx
    let snaps := Language.toSnapshotTree snap
-@@ -354,12 +456,13 @@ def runFrontend
+@@ -354,12 +462,13 @@ def runFrontend
    -- `regionsToModuleArtifacts`), needed to map the snapshot back in before we can access `env`.
    let saveSnap (incrFile : System.FilePath) (snapToSave : Language.Lean.InitialSnapshot) :
        IO Unit := do
@@ -356,7 +543,7 @@ index 8ec4fec..d6ff221 100644
  
    -- save full incremental snapshot for next invocation
 diff --git a/src/Lean/Environment.lean b/src/Lean/Environment.lean
-index ee36b8e..bc5d658 100644
+index ee36b8e..b1fe5f8 100644
 --- a/src/Lean/Environment.lean
 +++ b/src/Lean/Environment.lean
 @@ -2,10 +2,12 @@
@@ -372,7 +559,201 @@ index ee36b8e..bc5d658 100644
  public import Init.Data.Array.BinSearch
  public import Init.Data.Stream
  public import Init.System.Promise
-@@ -1923,30 +1925,32 @@ We only consider extensions starting with index `>= startingAt`.
+@@ -277,9 +279,84 @@ inductive Exception where
+   | interrupted
+ deriving Nonempty
+ 
++/-!
++Leaner (S212): lookups of imported names through a per-thread native memo. `importModules` marks an imported
++environment persistent (`leakEnv`), so its maps have reference count 0: they are never updated in place and are freed
++only with their compacted region, which empties the memo. For such a map and a persistent name, `m[n]?` is fixed: the
++memo (`library/used_constants.cpp`) answers a repeat without probing the map, and a hit allocates what the probe
++allocates (the `some` cell, none for a miss), so heartbeats are the same. Other maps and names are probed.
++`LEANER_DISABLE_IMPORTED_LOOKUP_MEMO` turns it off. Stage0's interpreter, which runs this code while stage1 is built,
++has no native code for the memo, so there the map is probed directly (`Internal.isStage0`, as in `Lean.Parser`).
++-/
++
++@[export lean_turbo_imported_const_get_core]
++private def importedConstGetCore (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
++  m[n]?
++
++@[extern "lean_turbo_imported_const_get"]
++opaque importedConstGetMemo? (m : @& Std.HashMap Name ConstantInfo) (n : @& Name) : Option ConstantInfo
++
++/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
++@[inline] def importedConstGet? (m : Std.HashMap Name ConstantInfo) (n : Name) : Option ConstantInfo :=
++  if Internal.isStage0 () then m[n]? else importedConstGetMemo? m n
++
++@[export lean_turbo_imported_mod_idx_get_core]
++private def importedModIdxGetCore (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
++  m[n]?
++
++@[extern "lean_turbo_imported_mod_idx_get"]
++opaque importedModIdxGetMemo? (m : @& Std.HashMap Name ModuleIdx) (n : @& Name) : Option ModuleIdx
++
++/-- `m[n]?`, answered by the memo when `m` and `n` are persistent (S212). -/
++@[inline] def importedModIdxGet? (m : Std.HashMap Name ModuleIdx) (n : Name) : Option ModuleIdx :=
++  if Internal.isStage0 () then m[n]? else importedModIdxGetMemo? m n
++
++@[extern "lean_turbo_imported_const_contains"]
++opaque importedConstContainsMemo (m : @& Std.HashMap Name ConstantInfo) (n : @& Name)
++    (core : @& (Std.HashMap Name ConstantInfo → Name → Bool)) : Bool
++
++/-- `m.contains n`, answered by the memo when `m` and `n` are persistent (S212). -/
++@[inline] def importedConstContains (m : Std.HashMap Name ConstantInfo) (n : Name) : Bool :=
++  if Internal.isStage0 () then m.contains n else importedConstContainsMemo m n fun m n => m.contains n
++
++@[extern "lean_turbo_imported_names_contain"]
++opaque importedNamesContainMemo (as : @& Array Name) (n : @& Name) (core : @& (Array Name → Name → Bool)) : Bool
++
++/-- `as.binSearchContains n Name.quickLt`, answered by the memo when `as` and `n` are persistent (S212): the entries
++of an imported module, sorted by name. Most modules have no entries in a given extension: an empty `as` is answered
++here, without the call. -/
++@[inline] def importedNamesContain (as : Array Name) (n : Name) : Bool :=
++  if as.isEmpty then false
++  else if Internal.isStage0 () then as.binSearchContains n Name.quickLt
++  else importedNamesContainMemo as n fun as n => as.binSearchContains n Name.quickLt
++
++@[extern "lean_turbo_imported_entries_find"]
++opaque importedEntriesFindMemo {α : Type} (as : @& Array (Name × α)) (k : @& (Name × α))
++    (core : @& (Array (Name × α) → Name × α → Option (Name × α))) : Option (Name × α)
++
++/-- `as.binSearch k (fun a b => Name.quickLt a.1 b.1)`, answered by the memo when `as` and `k.1` are persistent
++(S212): the entries of an imported module, sorted by name. An empty `as` is answered first, as `binSearch` answers
++it before it uses `k`: inlined, a caller then builds its key `(name, default)` only for a nonempty `as`, as it did
++with `binSearch`, so it allocates, and counts heartbeats, the same (most modules have no entries in a given
++extension; built for every lookup, the key cost up to 0.25 % more heartbeats per row). -/
++@[inline] def importedEntriesFind {α : Type} (as : Array (Name × α)) (k : Name × α) : Option (Name × α) :=
++  if as.isEmpty then none
++  else if Internal.isStage0 () then as.binSearch k (fun a b => Name.quickLt a.1 b.1)
++  else importedEntriesFindMemo as k fun as k => as.binSearch k (fun a b => Name.quickLt a.1 b.1)
++
+ namespace Environment
+ 
++/-- Leaner (S212, B788): the compiled code of `find?`, under the C name of stock's `find?` (`lean_environment_find`):
++`SMap.find?'`, with the imported map probed through `importedConstGet?`. `find?` keeps stock's definition, which the
++kernel and the elaborator see, so what can be proved about it is what stock Lean proves; `@[extern]` makes its calls
++run this code. -/
+ @[export lean_environment_find]
++private def findImported? (env : Environment) (n : Name) : Option ConstantInfo :=
++  match env.constants with
++  | ⟨true, m₁, _⟩ => importedConstGet? m₁ n
++  | ⟨false, m₁, m₂⟩ => (importedConstGet? m₁ n).orElse fun _ => m₂.find? n
++
++@[extern "lean_environment_find"]
+ def find? (env : Environment) (n : Name) : Option ConstantInfo :=
+   /- It is safe to use `find'` because we never overwrite imported declarations. -/
+   env.constants.find?' n
+@@ -813,6 +890,7 @@ negative lookups are as fast as positive ones.
+ 
+ Use `findTask` instead if any blocking should be avoided.
+ -/
++@[extern "l_Lean_Environment_findAsync_x3f"]
+ def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option AsyncConstantInfo := do
+   -- Avoid going through `AsyncConstantInfo` for `base` access
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -820,6 +898,7 @@ def findAsync? (env : Environment) (n : Name) (skipRealize := false) : Option As
+   findAsyncCore? (skipRealize := skipRealize) env n
+ 
+ /-- Like `findAsync?` but returns a task instead of resorting to blocking. -/
++@[extern "l_Lean_Environment_findTask"]
+ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Option AsyncConstantInfo) := Id.run do
+   -- Avoid going through `AsyncConstantInfo` for `base` access
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -830,6 +909,7 @@ def findTask (env : Environment) (n : Name) (skipRealize := false) : Task (Optio
+ Like `findAsync` but blocks on everything but the constant's body (if any), which is not accessible
+ through the result.
+ -/
++@[extern "l_Lean_Environment_findConstVal_x3f"]
+ def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
+   -- Avoid going through `AsyncConstantInfo` for `base` access
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+@@ -837,11 +917,45 @@ def findConstVal? (env : Environment) (n : Name) (skipRealize := false) : Option
+   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
+ 
+ /-- Like `findAsync?`, but blocks until the constant's info is fully available.  -/
++@[extern "l_Lean_Environment_find_x3f"]
+ def find? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
+   if let some c := env.base.get env |>.constants.map₁[n]? then
+     return c
+   env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
+ 
++/-
++Leaner (S212, B788): the compiled code of `findAsync?`, `findTask`, `findConstVal?` and `find?`, each under the C name
++of stock's function: the imported map is probed through `Kernel.importedConstGet?`. The four keep stock's
++definitions, which the kernel and the elaborator see, so what can be proved about them is what stock Lean proves;
++`@[extern]` makes their calls run this code.
++-/
++
++@[export l_Lean_Environment_findAsync_x3f]
++private def findAsyncImported? (env : Environment) (n : Name) (skipRealize := false) :
++    Option AsyncConstantInfo := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return .ofConstantInfo c
++  findAsyncCore? (skipRealize := skipRealize) env n
++
++@[export l_Lean_Environment_findTask]
++private def findTaskImported (env : Environment) (n : Name) (skipRealize := false) :
++    Task (Option AsyncConstantInfo) := Id.run do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return .pure <| some <| .ofConstantInfo c
++  findTaskCore (skipRealize := skipRealize) env n
++
++@[export l_Lean_Environment_findConstVal_x3f]
++private def findConstValImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantVal := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return c.toConstantVal
++  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantVal)
++
++@[export l_Lean_Environment_find_x3f]
++private def findImported? (env : Environment) (n : Name) (skipRealize := false) : Option ConstantInfo := do
++  if let some c := Kernel.importedConstGet? (env.base.get env |>.constants.map₁) n then
++    return c
++  env.findAsyncCore? n (skipRealize := skipRealize) |>.map (·.toConstantInfo)
++
+ /-- Checks if, in the public scope (`Environment.isExporting`), the given name refers to a
+ definition with a visible body, i.e. `ConstantInfo.hasValue`. Recall that outside the module
+ system, this is any definition. -/
+@@ -1146,11 +1260,21 @@ does its own, optimized existence check.
+ def contains (env : Environment) (n : Name) (skipRealize := true) : Bool :=
+   env.findAsync? (skipRealize := skipRealize) n |>.isSome
+ 
++/-- Leaner (S212, B788): the compiled code of `containsOnBranch`, reached through `l_Lean_Environment_containsOnBranch`
++(`library/used_constants.cpp`), which passes the arguments as stock's compiled `containsOnBranch` takes them:
++`SMap.contains`, with the imported map probed through `Kernel.importedConstContains`. -/
++private def containsOnBranchImported (env : Environment) (n : Name) : Bool :=
++  (env.asyncConsts.find? n |>.isSome) ||
++    match (env.base.get env).constants with
++    | ⟨true, m₁, _⟩ => Kernel.importedConstContains m₁ n
++    | ⟨false, m₁, m₂⟩ => Kernel.importedConstContains m₁ n || m₂.contains n
++
+ /--
+ Checks whether the given declaration is known on the current branch, in which case `findAsync?` will
+ not block.
+ -/
+-def containsOnBranch (env : Environment) (n : Name) : Bool :=
++@[extern "l_Lean_Environment_containsOnBranch"]
++def containsOnBranch (env : @& Environment) (n : @& Name) : Bool :=
+   (env.asyncConsts.find? n |>.isSome) || (env.base.get env).constants.contains n
+ 
+ /--
+@@ -1193,7 +1317,14 @@ def setMainModule (env : Environment) (m : Name) : Environment := Id.run do
+ def mainModule (env : Environment) : Name :=
+   env.header.mainModule
+ 
+-def getModuleIdxFor? (env : Environment) (declName : Name) : Option ModuleIdx :=
++/-- Leaner (S212, B788): the compiled code of `getModuleIdxFor?`, reached through
++`l_Lean_Environment_getModuleIdxFor_x3f` (`library/used_constants.cpp`), which passes the arguments as stock's
++compiled `getModuleIdxFor?` takes them: the map is probed through `Kernel.importedModIdxGet?`. -/
++private def getModuleIdxForImported? (env : Environment) (declName : Name) : Option ModuleIdx :=
++  Kernel.importedModIdxGet? (env.base.get env |>.const2ModIdx) declName
++
++@[extern "l_Lean_Environment_getModuleIdxFor_x3f"]
++def getModuleIdxFor? (env : @& Environment) (declName : @& Name) : Option ModuleIdx :=
+   -- async constants are always from the current module
+   env.base.get env |>.const2ModIdx[declName]?
+ 
+@@ -1923,30 +2054,32 @@ We only consider extensions starting with index `>= startingAt`.
  -/
  def mkExtNameMap (startingAt : Nat) : IO (Std.HashMap Name Nat) := do
    let descrs ← persistentEnvExtensionsRef.get
@@ -420,7 +801,7 @@ index ee36b8e..bc5d658 100644
    return states
  
  set_option compiler.ignoreBorrowAnnotation true in
-@@ -2076,11 +2080,22 @@ abbrev ImportStateM := StateRefT ImportState IO
+@@ -2076,11 +2209,22 @@ abbrev ImportStateM := StateRefT ImportState IO
  @[inline] nonrec def ImportStateM.run (x : ImportStateM α) (s : ImportState := default) : IO (α × ImportState) :=
    x.run s
  
@@ -448,7 +829,7 @@ index ee36b8e..bc5d658 100644
    if !main.1.isModule then
      return #[main]
    -- Opportunistically load all available parts.
-@@ -2091,20 +2106,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
+@@ -2091,20 +2235,29 @@ private def readModuleDataPartsOfMod (mod : Name) : IO (Array (ModuleData × Com
    let priv ← unsafe CompactedRegion.read (α := ModuleData) pFile #[main.2, server.2]
    return #[main, server, priv]
  
@@ -483,7 +864,7 @@ index ee36b8e..bc5d658 100644
  partial def importModulesCore
      (imports : Array Import) (globalLevel : OLeanLevel := .private)
      (arts : NameMap ImportArtifacts := {}) (isExported : Bool := globalLevel < .private)
-@@ -2112,7 +2136,9 @@ partial def importModulesCore
+@@ -2112,7 +2265,9 @@ partial def importModulesCore
      -- on imports
      (loadIRSig : Bool := false) :
      ImportStateM Unit := do
@@ -494,7 +875,7 @@ index ee36b8e..bc5d658 100644
    if globalLevel < .private then
      for i in imports do
        if let some mod := (← get).moduleNameMap[i.module]?.bind (·.mainModule?) then
-@@ -2175,7 +2201,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
+@@ -2175,7 +2330,8 @@ When neither `needsIR(A)` nor `A != none` is true, the module is not visited at
  the module map.
  -/
  where
@@ -504,7 +885,7 @@ index ee36b8e..bc5d658 100644
      for i in imports do
        -- `B > none`?
        let needsData := needsData && (i.isExported || importAll)
-@@ -2199,7 +2226,7 @@ where
+@@ -2199,7 +2355,7 @@ where
  
        let goRec mod := do
          if let some mod := mod.mainModule? then
@@ -513,7 +894,7 @@ index ee36b8e..bc5d658 100644
  
        if let some mod := (← get).moduleNameMap[i.module]? then
          -- when module is already imported, bump flags
-@@ -2209,8 +2236,8 @@ where
+@@ -2209,8 +2365,8 @@ where
          let needsIRTrans := needsIRTrans || mod.needsIRTrans
          let needsIR := needsIRTrans || importAll || (loadIRSig && needsData)
          let irPhases := if irPhases == mod.irPhases then irPhases else .all
@@ -524,7 +905,7 @@ index ee36b8e..bc5d658 100644
          if importAll != mod.importAll || isExported != mod.isExported ||
              needsIRTrans != mod.needsIRTrans || needsData != mod.hasData || irPhases != mod.irPhases then
            modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module { mod with
-@@ -2220,8 +2247,8 @@ where
+@@ -2220,8 +2376,8 @@ where
          continue
  
        -- newly discovered module
@@ -535,7 +916,7 @@ index ee36b8e..bc5d658 100644
        let mod := { i with importAll, isExported, irPhases, parts, irParts, needsIRTrans, hasData := needsData }
        goRec mod
        modify fun s => { s with
-@@ -2229,22 +2256,22 @@ where
+@@ -2229,22 +2385,22 @@ where
          moduleNames := s.moduleNames.push i.module
        }
    -- .olean + .olean.server (optional) + .olean.private (optional)
@@ -562,7 +943,7 @@ index ee36b8e..bc5d658 100644
  
  /--
  Returns `true` if `cinfo₁` and `cinfo₂` represent the same theorem/axiom, with `cinfo₁` potentially
-@@ -2300,17 +2327,12 @@ where
+@@ -2300,17 +2456,12 @@ where
        p := body
      p.isProp
  
@@ -585,7 +966,7 @@ index ee36b8e..bc5d658 100644
    let moduleData ← modules.mapM fun mod => do
      let some data := mod.mainModule? |
        throw <| IO.userError s!"missing data file for module {mod.module}"
-@@ -2319,45 +2341,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2319,45 +2470,112 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      let some data := mod.irData? loadIRSig |
        throw <| IO.userError s!"missing IR data file for module {mod.module}"
      return data
@@ -722,7 +1103,7 @@ index ee36b8e..bc5d658 100644
  
    let exts ← mkInitialExtensionStates
    let privateConstants : ConstMap := SMap.fromHashMap privateConstantMap false
-@@ -2374,18 +2463,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2374,18 +2592,27 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
    }
    let publicConstants : ConstMap := SMap.fromHashMap publicConstantMap false
    let publicBase := { privateBase with constants := publicConstants, header.regions := #[] }
@@ -755,7 +1136,7 @@ index ee36b8e..bc5d658 100644
    }
    if leakEnv then
      /- Mark persistent a first time before `finalizePersistentExtensions`, which
-@@ -2417,6 +2515,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
+@@ -2417,6 +2644,25 @@ def finalizeImport (s : ImportState) (imports : Array Import) (opts : Options) (
      realizeMapRef := (← IO.mkRef {})
    } }
  
@@ -781,7 +1162,7 @@ index ee36b8e..bc5d658 100644
  /--
  Creates environment object from given imports.
  
-@@ -2445,8 +2562,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
+@@ -2445,8 +2691,9 @@ def importModules (imports : Array Import) (opts : Options) (trustLevel : UInt32
        throw <| IO.userError "import failed, trying to import module with anonymous name"
    withImporting do
      plugins.forM fun {path, initFn?} => Lean.loadPlugin path initFn?
@@ -793,7 +1174,7 @@ index ee36b8e..bc5d658 100644
        s imports opts trustLevel
  
  /--
-@@ -2640,6 +2758,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
+@@ -2640,6 +2887,10 @@ def hasUnsafe (env : Environment) (e : Expr) : Bool :=
      | _ => false;
    c?.isSome
  
@@ -804,7 +1185,7 @@ index ee36b8e..bc5d658 100644
  /-- Plumbing function for `Lean.Meta.realizeValue`; see documentation there. -/
  def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forConst : Name) (key : α)
      (realize : Environment → Options → BaseIO Dynamic) : IO Dynamic := do
-@@ -2689,7 +2811,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
+@@ -2689,7 +2940,11 @@ def realizeValue [BEq α] [Hashable α] [TypeName α] (env : Environment) (forCo
          localRealizationCtxMap := realizeEnv.localRealizationCtxMap.insert forConst ctx
          importRealizationCtx? := env.importRealizationCtx?
        }
@@ -817,7 +1198,7 @@ index ee36b8e..bc5d658 100644
        pure res)
    IO.setNumHeartbeats heartbeats
 diff --git a/src/Lean/ExtraModUses.lean b/src/Lean/ExtraModUses.lean
-index 34069ca..aa052c0 100644
+index 34069ca..099e75b 100644
 --- a/src/Lean/ExtraModUses.lean
 +++ b/src/Lean/ExtraModUses.lean
 @@ -2,6 +2,7 @@
@@ -858,7 +1239,7 @@ index 34069ca..aa052c0 100644
        {if hint.isAnonymous then m!"" else m!" of {hint}"}"
 -    modifyEnv (extraModUses.addEntry · entry)
 +    -- The memos' natives are called only in checked runs: the bootstrap compiler interprets this function.
-+    if (← getOptions).natNeZero `synthInstance.sharedScope then
++    if (← getOptions).natNeZero Options.sharedScopeName then
 +      modifyEnv fun env => aliasForMemos env (extraModUses.addEntry env entry)
 +    else
 +      modifyEnv (extraModUses.addEntry · entry)
@@ -1051,8 +1432,62 @@ index 4986a2e..2708828 100644
    let p   := andthenFn whitespace Module.header.fn
    let tokens := Module.updateTokens (getTokenTable dummyEnv)
    let s   := p.run inputCtx { env := dummyEnv, options := {} } tokens (mkParserState inputCtx.inputString)
+diff --git a/src/Lean/ProjFns.lean b/src/Lean/ProjFns.lean
+index f58c99d..b759b8b 100644
+--- a/src/Lean/ProjFns.lean
++++ b/src/Lean/ProjFns.lean
+@@ -34,6 +34,22 @@ def addProjectionFnInfo (env : Environment) (projName : Name) (ctorName : Name)
+ 
+ namespace Environment
+ 
++/-- Leaner (S247b): the compiled code of `getProjectionFnInfo?`, under the C name of stock's function: the module's
++entries of `projectionFnInfoExt` are searched through `Kernel.importedEntriesFind` (S212), where
++`MapDeclarationExtension.find?`, whose compiled code is stock's (B788), bisects them. `getProjectionFnInfo?` keeps
++stock's definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_Environment_getProjectionFnInfo_x3f]
++private def getProjectionFnInfoImported? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
++  match env.getModuleIdxFor? projName with
++  | some modIdx =>
++    match Kernel.importedEntriesFind (projectionFnInfoExt.getModuleEntries (level := .exported) env modIdx)
++        (projName, default) with
++    | some e => some e.2
++    | none   => none
++  | none => (projectionFnInfoExt.getState (asyncMode := projectionFnInfoExt.toEnvExtension.asyncMode)
++      (asyncDecl := projName) env).find? projName
++
++@[extern "l_Lean_Environment_getProjectionFnInfo_x3f"]
+ def getProjectionFnInfo? (env : Environment) (projName : Name) : Option ProjectionFunctionInfo :=
+   projectionFnInfoExt.find? env projName
+ 
+diff --git a/src/Lean/ReducibilityAttrs.lean b/src/Lean/ReducibilityAttrs.lean
+index fe45e3a..fe49516 100644
+--- a/src/Lean/ReducibilityAttrs.lean
++++ b/src/Lean/ReducibilityAttrs.lean
+@@ -76,6 +76,22 @@ builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × Redu
+     finalizeImport := fun d => d.switch
+   }
+ 
++/-- Leaner (S212, B788): the compiled code of `getReducibilityStatusCore`, under the C name of stock's function: the
++module's entries are searched through `Kernel.importedEntriesFind`. `getReducibilityStatusCore` keeps stock's
++definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
++@[export l_Lean_getReducibilityStatusCore]
++private def getReducibilityStatusCoreImported (env : Environment) (declName : Name) : ReducibilityStatus :=
++  let m := reducibilityExtraExt.getState env
++  if let some status := m.find? declName then
++    status
++  else match env.getModuleIdxFor? declName with
++  | some modIdx =>
++    match Kernel.importedEntriesFind (reducibilityCoreExt.getModuleEntries env modIdx) (declName, .semireducible) with
++    | some (_, status) => status
++    | none => .semireducible
++  | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
++
++@[extern "l_Lean_getReducibilityStatusCore"]
+ def getReducibilityStatusCore (env : Environment) (declName : Name) : ReducibilityStatus :=
+   let m := reducibilityExtraExt.getState env
+   if let some status := m.find? declName then
 diff --git a/src/library/module.cpp b/src/library/module.cpp
-index 402e522..17b4c8b 100644
+index 402e522..bc890cd 100644
 --- a/src/library/module.cpp
 +++ b/src/library/module.cpp
 @@ -5,9 +5,12 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -1068,7 +1503,16 @@ index 402e522..17b4c8b 100644
  #include <utility>
  #include <string>
  #include <sstream>
-@@ -228,24 +231,30 @@ static size_t lib_table_size(std::vector<lib_info> const & libs) {
+@@ -16,6 +19,8 @@ Authors: Leonardo de Moura, Gabriel Ebner, Sebastian Ullrich
+ #include <sys/stat.h>
+ #include <cerrno>
+ #include <cstring>
++#include <climits>
++#include <cstdlib>
+ #include "runtime/thread.h"
+ #include "runtime/interrupt.h"
+ #include "runtime/sstream.h"
+@@ -228,24 +233,30 @@ static size_t lib_table_size(std::vector<lib_info> const & libs) {
  }
  
  
@@ -1108,7 +1552,7 @@ index 402e522..17b4c8b 100644
          size_t new_base = 0;
          bool found = false;
          for (lib_info const & lib : current_libs) {
-@@ -255,9 +264,16 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
+@@ -255,9 +266,16 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
                  break;
              }
          }
@@ -1126,7 +1570,7 @@ index 402e522..17b4c8b 100644
          ptrdiff_t delta = static_cast<ptrdiff_t>(new_base) - static_cast<ptrdiff_t>(old_base);
          relocs.push_back({old_base, delta});
      }
-@@ -265,9 +281,26 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
+@@ -265,9 +283,26 @@ static std::vector<std::pair<size_t, ptrdiff_t>> read_lib_table_from_buffer(char
      return relocs;
  }
  
@@ -1156,7 +1600,7 @@ index 402e522..17b4c8b 100644
      // `mmap` addresses must be page-aligned. The default (non-huge) page size on x86-64 is 4KB;
      // `MapViewOfFileEx` addresses must be aligned to the "memory allocation granularity" (64KB).
      const size_t ALIGN = 1LL<<16;
-@@ -287,10 +320,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -287,10 +322,12 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
          // 64-bit output.
          size_t base_addr = name(mod, true).hash();
          // x86-64 user space is currently limited to the lower 47 bits
@@ -1173,7 +1617,7 @@ index 402e522..17b4c8b 100644
          base_addr = base_addr & ~(ALIGN - 1);
          std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
          cs_obj = object_ref(mk_compactor(reinterpret_cast<void *>(base_addr),
-@@ -331,7 +366,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -331,7 +368,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
              strncpy(header.githash, LEAN_GITHASH, sizeof(header.githash));
              out.write(reinterpret_cast<char *>(&header), sizeof(header));
  
@@ -1182,7 +1626,7 @@ index 402e522..17b4c8b 100644
              out.write(static_cast<char const *>(compactor.data()) + file_offset + sizeof(olean_header),
                        compactor.size() - file_offset - sizeof(olean_header));
          } else {
-@@ -357,7 +392,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -357,7 +394,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
              // serialized, so it is written just below.
              compactor.alloc(sizeof(size_t));
  
@@ -1191,7 +1635,7 @@ index 402e522..17b4c8b 100644
  
              size_t data_offset = file_offset + sizeof(olean_header) + sizeof(size_t);
              size_t data_size = compactor.size() - data_offset;
-@@ -428,6 +463,18 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
+@@ -428,6 +465,18 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_save(b_obj_arg ofname, b_o
      return io_result_mk_ok(cs_obj.steal());
  }
  
@@ -1210,7 +1654,7 @@ index 402e522..17b4c8b 100644
  static object * mk_compacted_region(b_obj_arg ofname, object * root,
                                      char * buffer, size_t base_addr, size_t full_sz, bool is_mmap) {
      object * r = lean_alloc_ctor(0, 2, sizeof(size_t) * 3 + 1);
-@@ -449,7 +496,35 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
+@@ -449,7 +498,65 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
  // root to be interpreted as — the C side does no type checking and the caller is responsible for
  // using a type compatible with what was saved (see `CompactedRegion.read`).
  // Supports both `v2` and `v3` formats.
@@ -1243,11 +1687,41 @@ index 402e522..17b4c8b 100644
 +}
 +#endif
 +
++#ifndef LEAN_WINDOWS
++/* An import maps each part of every module it reads (`.olean`, and for a module of the module system or a file importing
++   with IR its `.olean.server`, `.olean.private`, `.ir.sig` and `.ir`) and takes the pages by faults, one at a time on the
++   importing thread. Files that are not in the page cache (after a reboot, a build or a copy) then cost an import several
++   times its warm time: `import Mathlib` took 34-42 s cold against 2 s warm, 12 s with every part read ahead (S108d). So
++   each part is advised to the kernel as a whole when it is opened, to be read asynchronously: the reads of all the parts
++   an import opens overlap. The advice changes nothing that is read; `LEAN_OLEAN_READAHEAD=0` turns it off. */
++static bool readahead_enabled() {
++    static bool const enabled = [] {
++        char const * v = getenv("LEAN_OLEAN_READAHEAD");
++        return v == nullptr || (strcmp(v, "0") != 0 && strcmp(v, "false") != 0);
++    }();
++    return enabled;
++}
++
++static void advise_readahead(int fd, size_t size) {
++    if (size == 0 || !readahead_enabled()) return;
++#if defined(F_RDADVISE)
++    struct radvisory ra;
++    ra.ra_offset = 0;
++    ra.ra_count = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(INT_MAX)));
++    (void)fcntl(fd, F_RDADVISE, &ra);
++#elif defined(POSIX_FADV_WILLNEED)
++    (void)posix_fadvise(fd, 0, static_cast<off_t>(size), POSIX_FADV_WILLNEED);
++#else
++    (void)fd;
++#endif
++}
++#endif
++
 +static object * compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions, bool in_memory) {
      std::string olean_fn(lean_string_cstr(ofname));
      try {
          std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
-@@ -467,6 +542,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -467,6 +574,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
  #else
          file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
          if (!fd) {
@@ -1258,7 +1732,18 @@ index 402e522..17b4c8b 100644
              return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
          }
  #endif
-@@ -538,6 +617,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -476,6 +587,10 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
+         }
+         size_t size = st.st_size;
++#ifndef LEAN_WINDOWS
++        // `in_memory` reads the whole file below anyway, in parallel.
++        if (!in_memory) advise_readahead(fd.get(), size);
++#endif
+ 
+         olean_header default_header = {};
+         olean_header header;
+@@ -538,6 +653,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
              if (buffer != MAP_FAILED) munmap(buffer, size);
              buffer = nullptr;
          }
@@ -1283,7 +1768,7 @@ index 402e522..17b4c8b 100644
  #endif
  #endif
  
-@@ -580,26 +677,17 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -580,26 +713,17 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
          size_t data_section_off = sizeof(olean_header);
          size_t data_section_sz = size - sizeof(olean_header);
          if (header.version == 3) {
@@ -1316,7 +1801,7 @@ index 402e522..17b4c8b 100644
          region_reader reader(
              data_section_sz, buffer + data_section_off,
              base_addr + data_section_off,
-@@ -618,6 +706,20 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
+@@ -618,7 +742,24 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
      }
  }
  
@@ -1334,10 +1819,14 @@ index 402e522..17b4c8b 100644
 +#endif
 +}
 +
++void drop_region_memos();   // used_constants.cpp
++
  extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
++    drop_region_memos();
      char * buffer = region_buffer(region);
      size_t full_sz = region_size(region);
-@@ -628,6 +730,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;
+@@ -628,6 +769,7 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      // refcount-free buffer object, so it needs no decrement.
      lean_ctor_set(region, 1, lean_box(0));
      lean_dec_ref(region);
@@ -1345,7 +1834,7 @@ index 402e522..17b4c8b 100644
      if (is_mmap) {
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -645,4 +748,191 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
+@@ -645,4 +787,209 @@ extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object
      return lean_io_result_mk_ok(lean_box(0));
  }
  
@@ -1469,6 +1958,11 @@ index 402e522..17b4c8b 100644
 +        const size_t header_size = sizeof(olean_header) + sizeof(size_t);
 +        size_t map_size = (header_size + data_total + 0xffff) & ~size_t(0xffff);
 +        char * arena = reserve_image_arena(hash_str(image_fn.size(), reinterpret_cast<unsigned char const *>(image_fn.data()), 11), map_size);
++        // Unmapped on every way out, a failure to read a part or to write the image included (B644).
++        struct arena_guard {
++            char * p; size_t n;
++            ~arena_guard() { munmap(p, n); }
++        } unmap_arena{arena, map_size};
 +        char * data = arena + header_size;
 +        std::vector<region_view> all_views;
 +        for (auto & g : groups) {
@@ -1503,6 +1997,14 @@ index 402e522..17b4c8b 100644
 +        std::string tmp_fn = image_fn + ".tmp." + std::to_string(getpid());
 +        {
 +            std::ofstream out(tmp_fn, std::ios_base::binary);
++            // The reason goes into the message (B644): a full disk, a missing or read-only directory and a file size
++            // limit otherwise all read "failed to write the image file". `errno` is the open's here, and after it the
++            // first failed write's or the close's.
++            if (!out.is_open()) {
++                int err = errno;
++                throw exception((sstream() << "failed to create the image file: " << strerror(err)).str());
++            }
++            errno = 0;
 +            olean_header header = {};
 +            header.version = 3;
 +            header.base_addr = reinterpret_cast<size_t>(arena);
@@ -1517,13 +2019,18 @@ index 402e522..17b4c8b 100644
 +            write_lib_table(out, used);
 +            out.close();
 +            if (out.fail()) {
++                int err = errno;
 +                std::remove(tmp_fn.c_str());
++                if (err != 0)
++                    throw exception((sstream() << "failed to write the image file: " << strerror(err)).str());
 +                throw exception("failed to write the image file");
 +            }
 +        }
-+        munmap(arena, map_size);
-+        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0)
-+            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(errno)).str());
++        if (std::rename(tmp_fn.c_str(), image_fn.c_str()) != 0) {
++            int err = errno;
++            std::remove(tmp_fn.c_str());
++            throw exception((sstream() << "failed to rename '" << tmp_fn << "': " << strerror(err)).str());
++        }
 +        return io_result_mk_ok(box(0));
 +    } catch (exception & ex) {
 +        return io_result_mk_error((sstream() << "failed to pack '" << image_fn << "': " << ex.what()).str());

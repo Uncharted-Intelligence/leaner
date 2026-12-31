@@ -100,9 +100,9 @@ the theorem's own: `simp`, `simp_all`, `simpa`, `norm_num`, `omega`, `decide`,
 `linarith`, `nlinarith`, `positivity`, `ring`, `field_simp`, `aesop`, `tauto`,
 `grind`, `exact?`, `rfl` (as a tactic and as a term), `infer_instance`,
 `trivial`, or `intros` then `simp [*] at *`. Nobody knows their verdicts in
-advance: most fail, many at their heartbeat limit, and standard Lean's kept
-verdicts decide. They come from 1,200 of the corpus's theorems, most of them
-tried by two tactics, so that what the pool shares between requests is exercised
+advance: most fail (with seed 0, 1,868 of the 2,150, 3 of them at their
+heartbeat limit), and standard Lean's kept verdicts decide. With seed 0 they
+come from 1,155 of the corpus's theorems, 995 of them tried by two tactics, so that what the pool shares between requests is exercised
 on failures and on goals that two requests try in the same worker. Theorems
 proved by a structure's fields after `where`, or stated with a `let` or `have`,
 are left out. With seed 0, standard Lean accepts 282 of them: `exact?` 143 of
@@ -129,7 +129,8 @@ Verdicts compare what each side decided, not what Leaner's kernel was shown.
 proof and its header added, and the script, run by standard Lean, adds them to
 Mathlib through its own kernel. Given the requests, it also elaborates each
 statement after its header, as Lean states a theorem there, and has its kernel
-check that the exported target proves it. So neither Leaner's kernel nor its
+check that the exported target proves it, at the universe levels Leaner bound it
+at or at others the two statements suggest. So neither Leaner's kernel nor its
 elaboration of the statement is trusted for what it accepts.
 
 ```sh
@@ -146,12 +147,14 @@ every time the pool accepted the id. The script pairs the exports of an id with
 its rows one to one, each with a row whose statement it proves, so two exports
 of one id cannot pass for two rows when they prove only one row's statement;
 the rows of an id must all be in the same file. It prints a line for each
-export refused, or paired with a row whose statement standard Lean does not
-elaborate (`unbound`), then a summary: the exports checked (`files`), `bound`,
-`unbound`, `refused`, the rows read, the rows no export is paired with, and the
-exports named for no row, which are not checked. `files` should equal the
-number of verdicts that are `ok`. It exits 1 if an export was refused, or if
-nothing was checked: the directory holds no export, or none named for a row.
+export refused, `undecided` (its kernel had not bound the row within
+`STOCK_REPLAY_ROW_SECONDS`, 120 by default), or paired with a row whose
+statement standard Lean does not elaborate (`unbound`), then a summary: the
+exports checked (`files`), `bound`, `unbound`, `refused`, `undecided`, the rows
+read, the rows no export is paired with, and the exports named for no row,
+which are not checked. `files` should equal the number of verdicts that are
+`ok`. It exits 1 if an export was refused or undecided, or if nothing was
+checked: the directory holds no export, or none named for a row.
 The pool must import what the script imports: `Mathlib`, or the modules
 `STOCK_REPLAY_IMPORTS` names. On December 2, 2026,
 with Leaner at `73098b0e`: all 10,000

@@ -207,6 +207,13 @@ class Pool:
             command.append("--concurrent")
         if self.prefix:
             command.append("--prefix")
+        if sys.platform == "darwin" and "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" not in env:
+            # On macOS the Objective-C runtime aborts a child forked from a process with threads when the child
+            # initializes a class, as the resolver does at a file's first lookup of a host name that is not local.
+            # The runtime reads this switch only when the process starts; the worker removes it again before it
+            # compiles anything, so a file's code sees the environment Lake gave it.
+            command.append("--restore-fork-env")
+            env = dict(env, OBJC_DISABLE_INITIALIZE_FORK_SAFETY="YES")
         command.append(self.warm_import)
         if stack is not None:
             command.append("--restore-stack-env")

@@ -1,5 +1,5 @@
 diff --git a/src/runtime/object.cpp b/src/runtime/object.cpp
-index 3570737..d29fb5c 100644
+index 3570737..7ef9690 100644
 --- a/src/runtime/object.cpp
 +++ b/src/runtime/object.cpp
 @@ -3,15 +3,19 @@ Copyright (c) 2018 Microsoft Corporation. All rights reserved.
@@ -30,7 +30,17 @@ index 3570737..d29fb5c 100644
  #include "runtime/hash.h"
  
  #if defined(__GLIBC__) || defined(__APPLE__)
-@@ -548,12 +553,26 @@ static obj_res mark_persistent_fn(obj_arg o) {
+@@ -70,6 +75,9 @@ __attribute__((weak)) void free_sized(void *ptr, size_t) {
+ // see `Task.Priority.max`
+ #define LEAN_MAX_PRIO 8
+ #define LEAN_SYNC_PRIO std::numeric_limits<unsigned>::max()
++// Leaner (B755): a task that `lean` runs on another thread and a single-threaded process runs on the thread that
++// resolves what it depends on (see `turbo_other_thread_heartbeats`).
++#define LEAN_TURBO_INLINE_PRIO (std::numeric_limits<unsigned>::max() - 1)
+ 
+ namespace lean {
+ 
+@@ -548,12 +556,26 @@ static obj_res mark_persistent_fn(obj_arg o) {
  #endif
  
  extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
@@ -59,7 +69,7 @@ index 3570737..d29fb5c 100644
              o->m_rc = 0;
  #if defined(__has_feature)
  #if __has_feature(address_sanitizer)
-@@ -569,7 +588,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+@@ -569,7 +591,7 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
              if (tag <= LeanMaxCtorTag) {
                  object ** it  = lean_ctor_obj_cptr(o);
                  object ** end = it + lean_ctor_num_objs(o);
@@ -68,7 +78,7 @@ index 3570737..d29fb5c 100644
              } else {
                  switch (tag) {
                  case LeanScalarArray:
-@@ -583,29 +602,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
+@@ -583,29 +605,29 @@ extern "C" LEAN_EXPORT void lean_mark_persistent(object * o) {
                      break;
                  }
                  case LeanTask:
@@ -105,7 +115,7 @@ index 3570737..d29fb5c 100644
                      break;
                  default:
                      lean_unreachable();
-@@ -627,11 +646,19 @@ static obj_res mark_mt_fn(obj_arg o) {
+@@ -627,11 +649,41 @@ static obj_res mark_mt_fn(obj_arg o) {
      return lean_box(0);
  }
  
@@ -117,6 +127,28 @@ index 3570737..d29fb5c 100644
 +extern "C" LEAN_EXPORT void lean_set_single_threaded(bool on) { g_single_threaded = on; }
 +extern "C" LEAN_EXPORT bool lean_is_single_threaded() { return g_single_threaded; }
 +
++/* Leaner (B755): single-threaded, a task runs on the calling thread where `lean` runs it on another: a spawned task,
++   and a map or bind that is not `sync`. `lean` counts what such a task allocates as heartbeats of that other thread,
++   so the calling thread's count is set back after it, plus what `lean` allocates on the calling thread to start it
++   (`charged`: the task and its `imp`, and the closure of a map or bind). Counted, a request's heartbeat limit was
++   reached by work `lean` does not count against it, such as the kernel's check of a realized constant. */
++namespace {
++struct turbo_other_thread_heartbeats {
++    uint64_t m_after;
++    explicit turbo_other_thread_heartbeats(uint64_t charged) : m_after(get_num_heartbeats() + charged) {}
++    ~turbo_other_thread_heartbeats() { set_heartbeats(m_after); }
++};
++}
++
++/* A function the compiler keeps out of line: an inlined thread-local read is hoisted out of its caller's loops, and on
++   macOS each read is a call (`_tlv_get_addr`). The task manager's code that runs a task inline is inlined into
++   `lean_dec_ref_cold`, so the read of its heartbeat guard was made at every free. */
++#if defined(_MSC_VER)
++#define LEAN_TURBO_OUT_OF_LINE __declspec(noinline)
++#else
++#define LEAN_TURBO_OUT_OF_LINE __attribute__((noinline))
++#endif
++
  extern "C" LEAN_EXPORT void lean_mark_mt(object * o) {
  #ifndef LEAN_MULTI_THREAD
      return;
@@ -126,7 +158,31 @@ index 3570737..d29fb5c 100644
  
      buffer<object*> todo;
      todo.push_back(o);
-@@ -769,10 +796,24 @@ class task_manager {
+@@ -753,6 +805,12 @@ class task_manager {
+         return result;
+     }
+ 
++    /* A task of `LEAN_TURBO_INLINE_PRIO`, run on the calling thread, which counts none of its heartbeats (B755). */
++    LEAN_TURBO_OUT_OF_LINE void run_task_inline(unique_lock<mutex> & lock, lean_task_object * t) {
++        turbo_other_thread_heartbeats other(0);
++        run_task(lock, t);
++    }
++
+     void enqueue_core(unique_lock<mutex> & lock, lean_task_object * t) {
+         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
+         lean_assert(imp);
+@@ -761,6 +819,10 @@ class task_manager {
+             run_task(lock, t);
+             return;
+         }
++        if (prio == LEAN_TURBO_INLINE_PRIO) {
++            run_task_inline(lock, t);
++            return;
++        }
+         if (prio > LEAN_MAX_PRIO) {
+             spawn_dedicated_worker(t);
+             return;
+@@ -769,10 +831,24 @@ class task_manager {
              m_max_prio = prio;
          m_queues[prio].push_back(t);
          m_queues_size++;
@@ -154,7 +210,7 @@ index 3570737..d29fb5c 100644
      }
  
      void deactivate_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
-@@ -894,7 +935,7 @@ class task_manager {
+@@ -894,7 +970,7 @@ class task_manager {
      void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
          mark_mt(v);
          t->m_value = v;
@@ -163,7 +219,31 @@ index 3570737..d29fb5c 100644
          handle_finished(lock, t, imp);
          /* After the task has been finished and we propagated
             dependencies, we can release `imp` and keep just the value */
-@@ -1025,6 +1066,16 @@ public:
+@@ -936,6 +1012,13 @@ public:
+         m_max_std_workers(max_std_workers) {
+     }
+ 
++    /* Leaner: the tasks queued or running, dedicated ones included (`lean_turbo_live_tasks`). */
++    unsigned live_tasks() {
++        unique_lock<mutex> lock(m_mutex);
++        return m_queues_size + static_cast<unsigned>(m_std_workers.size() - m_idle_std_workers) +
++            m_num_dedicated_workers;
++    }
++
+     ~task_manager() {
+         {
+             unique_lock<mutex> lock(m_mutex);
+@@ -997,7 +1080,8 @@ public:
+             return;
+         // see `Task.get`
+         bool in_pool = g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio <= LEAN_MAX_PRIO;
+-        if (g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO) {
++        if (g_current_task_object && (g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO ||
++                                      g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_TURBO_INLINE_PRIO)) {
+             lean_panic("`Task.get` called from a `(sync := true)` task");
+         }
+         if (in_pool) {
+@@ -1025,6 +1109,16 @@ public:
      }
  
      void deactivate_task(lean_task_object * t) {
@@ -180,43 +260,69 @@ index 3570737..d29fb5c 100644
          unique_lock<mutex> lock(m_mutex);
          if (object * v = t->m_value) {
              lean_assert(t->m_imp.load(std::memory_order_relaxed) == nullptr);
-@@ -1154,7 +1205,7 @@ static lean_task_object * alloc_task(obj_arg v) {
+@@ -1100,6 +1194,13 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
+     }
+ }
  
- 
++/* Leaner: how many tasks are queued or running in this process, dedicated ones included; 0 without a task
++   manager. A pool's worker that finds one left after a file or request ends once it has answered, as `lean` ends
++   such a task with the file's process (`Lean.Turbo.Engine.tasksLeft`). */
++extern "C" LEAN_EXPORT uint32_t lean_turbo_live_tasks() {
++    return g_task_manager ? g_task_manager->live_tasks() : 0;
++}
++
+ scoped_task_manager::scoped_task_manager(unsigned num_workers) {
+     lean_assert(g_task_manager == nullptr);
+ #if defined(LEAN_MULTI_THREAD)
+@@ -1156,6 +1257,14 @@ static lean_task_object * alloc_task(obj_arg v) {
  extern "C" LEAN_EXPORT obj_res lean_task_spawn_core(obj_arg c, unsigned prio, bool keep_alive) {
--    if (!g_task_manager) {
-+    if (!g_task_manager || g_single_threaded) {
+     if (!g_task_manager) {
          return lean_task_pure(apply_1(c, box(0)));
++    } else if (g_single_threaded) {
++        object * v;
++        {
++            // `lean` allocates the task and its `imp` here, `lean_task_pure` below the task.
++            turbo_other_thread_heartbeats other(1);
++            v = apply_1(c, box(0));
++        }
++        return lean_task_pure(v);
      } else {
          lean_task_object * new_task = alloc_task(c, prio, keep_alive);
-@@ -1177,10 +1228,11 @@ static obj_res task_map_fn(obj_arg f, obj_arg t, obj_arg w) {
- 
- extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned prio,
+         g_task_manager->enqueue(new_task);
+@@ -1179,8 +1288,17 @@ extern "C" LEAN_EXPORT obj_res lean_task_map_core(obj_arg f, obj_arg t, unsigned
        bool sync, bool keep_alive) {
--    if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
-+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(t)->m_value)) {
+     if (!g_task_manager || (sync && lean_to_task(t)->m_value)) {
          return lean_task_pure(apply_1(f, lean_task_get_own(t)));
++    } else if (g_single_threaded && lean_to_task(t)->m_value) {
++        object * v;
++        {
++            // `lean` allocates the closure, the task and its `imp` here, `lean_task_pure` below the task.
++            turbo_other_thread_heartbeats other(2);
++            v = apply_1(f, lean_task_get_own(t));
++        }
++        return lean_task_pure(v);
      } else {
 -        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
 +        // Single-threaded: the dependent runs on the thread resolving `t`, as a sync task does.
-+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
++        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_map_fn, f, t), sync ? LEAN_SYNC_PRIO : g_single_threaded ? LEAN_TURBO_INLINE_PRIO : prio, keep_alive);
          g_task_manager->add_dep(lean_to_task(t), new_task);
          return (lean_object*)new_task;
      }
-@@ -1239,10 +1291,10 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
- 
- extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigned prio,
+@@ -1241,8 +1359,12 @@ extern "C" LEAN_EXPORT obj_res lean_task_bind_core(obj_arg x, obj_arg f, unsigne
        bool sync, bool keep_alive) {
--    if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
-+    if (!g_task_manager || ((sync || g_single_threaded) && lean_to_task(x)->m_value)) {
+     if (!g_task_manager || (sync && lean_to_task(x)->m_value)) {
          return apply_1(f, lean_task_get_own(x));
++    } else if (g_single_threaded && lean_to_task(x)->m_value) {
++        // `lean` allocates the closure, the task and its `imp` here.
++        turbo_other_thread_heartbeats other(3);
++        return apply_1(f, lean_task_get_own(x));
      } else {
 -        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : prio, keep_alive);
-+        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync || g_single_threaded ? LEAN_SYNC_PRIO : prio, keep_alive);
++        lean_task_object * new_task = alloc_task(mk_closure_3_2(task_bind_fn1, x, f), sync ? LEAN_SYNC_PRIO : g_single_threaded ? LEAN_TURBO_INLINE_PRIO : prio, keep_alive);
          g_task_manager->add_dep(lean_to_task(x), new_task);
          return (lean_object*)new_task;
      }
-@@ -1593,7 +1645,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_pow(b_lean_obj_arg a1, b_lean_obj_a
+@@ -1593,7 +1715,8 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_pow(b_lean_obj_arg a1, b_lean_obj_a
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
      if (lean_is_scalar(a1)) {
        if (lean_is_scalar(a2))
@@ -226,7 +332,7 @@ index 3570737..d29fb5c 100644
        else
          return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
      } else {
-@@ -1604,6 +1657,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
+@@ -1604,6 +1727,235 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_a
      }
  }
  
@@ -462,7 +568,7 @@ index 3570737..d29fb5c 100644
  extern "C" LEAN_EXPORT lean_obj_res lean_nat_log2(b_lean_obj_arg a) {
      if (lean_is_scalar(a)) {
        unsigned res = 0;
-@@ -2727,11 +3009,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
+@@ -2727,11 +3079,27 @@ extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
  // =======================================
  // Name primitives
  
@@ -495,7 +601,7 @@ index 3570737..d29fb5c 100644
      while (true) {
          lean_assert(!lean_is_scalar(n1));
          lean_assert(!lean_is_scalar(n2));
-@@ -2758,6 +3056,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
+@@ -2758,6 +3126,41 @@ extern "C" LEAN_EXPORT uint8 lean_name_eq(b_lean_obj_arg n1, b_lean_obj_arg n2)
          */
      }
  }

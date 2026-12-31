@@ -108,6 +108,173 @@ def base : Nat := 7
         result = self.check(server, "def base : Nat := 7\nvariable (n : Nat)", 3, False, command)
         self.assertIn("String", str(result["errors"]), result)
 
+    # A trusted header's `variable` commands are checked as Lean checks them: each in the scope it is declared in, and not
+    # again in the header's final scope, where Lean's theorem reports no error of theirs (B759). Stock `lean` accepts the
+    # first and the last of these files (the header, then the command) and rejects the others with the error given.
+    VARIABLE_SCOPES = [
+        ("variable (n : Nat) (h : (default : List Nat × List Nat) = default)\nset_option synthInstance.maxSize 2",
+         "theorem t : n = n := rfl", "n = n", "t", None),
+        ("set_option synthInstance.maxSize 2\nvariable (n : Nat) (h : (default : List Nat × List Nat) = default)\n"
+         "set_option synthInstance.maxSize 128", "theorem t : n = n := rfl", "n = n", "t", "failed to synthesize"),
+        ("set_option autoImplicit false\nvariable (h : succ 0 = 1)\nopen Nat", "theorem t : True := trivial", "True", "t",
+         "Unknown identifier `succ`"),
+        ("set_option autoImplicit false\nvariable (h : succ 0 = 1)\nnamespace Nat", "theorem t : True := trivial\nend Nat",
+         "True", "Nat.t", "Unknown identifier `succ`"),
+        ("set_option autoImplicit false\nvariable (α : Sort w)\nuniverse w", "theorem t : True := trivial", "True", "t",
+         "unknown universe level `w`"),
+        ("set_option autoImplicit false\nsection\nvariable (x : NoSuchType)\nend", "theorem t : True := trivial", "True",
+         "t", "Unknown identifier `NoSuchType`"),
+        ("set_option autoImplicit false\nopen Nat in\nvariable (h : NoSuchThing)", "theorem t : True := trivial", "True",
+         "t", "Unknown identifier `NoSuchThing`"),
+        ("variable (n : Nat)\nsection\nvariable (h : n = n)", "theorem t : n = n := rfl\nend", "n = n", "t", None),
+    ]
+
+    def assert_variable_scope(self, result, error, case):
+        self.assertEqual(result["ok"], error is None, (case, result))
+        if error is not None:
+            self.assertIn(error, "\n".join(result["errors"]), (case, result))
+
+    # Two or more `variable` commands with no other command after them: the statement's single elaboration of all their
+    # binders settles them only at the end, where Lean checks each command after settling the earlier ones (B767). The
+    # verdicts are stock Lean's: the first three reject (an instance problem left stuck, a type mismatch at the second
+    # command), and a variable declared inside `#guard_msgs` is checked there, not again by the statement.
+    VARIABLE_COMMANDS = [
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = default)\nvariable (h2 : x = (1 : Nat))",
+         "theorem t : True := trivial", "True", "t", "typeclass instance problem is stuck"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = default)\nsection\nvariable (h2 : x = (1 : Nat))",
+         "theorem t : True := trivial", "True", "t", "typeclass instance problem is stuck"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = 1)\nvariable (h2 : x = (1.5 : Float))",
+         "theorem t : True := trivial", "True", "t", "Float"),
+        ("set_option autoImplicit false\nvariable (x : _) (h : x = 1)\nvariable (h2 : (x : Option Nat) = some 1)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("set_option autoImplicit false\n#guard_msgs (drop error) in\nvariable (h : NoSuch)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("set_option autoImplicit false\n#guard_msgs (drop error) in\nvariable (h : NoSuch)\nvariable (n : Nat)",
+         "theorem t : True := trivial", "True", "t", None),
+        ("variable (n : Nat)\nvariable (h : n = n)", "theorem t : n = n := rfl", "n = n", "t", None),
+        ("set_option autoImplicit false\nvariable (n : Nat)\nvariable (h : n = NoSuch)",
+         "theorem t : True := trivial", "True", "t", "Unknown identifier `NoSuch`"),
+    ]
+
+    # The statement and the header's variables are elaborated with the header's options, as Lean elaborates
+    # `theorem _ : statement := @target` after the candidate: a limit that the candidate's own command raises does not
+    # apply to them. Stock Lean rejects each of these with that check after the proof (`stock_suffix`); without it,
+    # it accepts the first, third and fifth, whose statement it does not check.
+    SUM = " + ".join(["0"] * 60)
+    HEADER_OPTIONS = [
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxRecDepth 40",
+         "set_option maxRecDepth 512 in\ntheorem t : True := trivial", "True", "t", "maximum recursion depth"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxRecDepth 40",
+         "theorem t : True := trivial", "True", "t", "maximum recursion depth"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxHeartbeats 1",
+         "set_option maxHeartbeats 200000 in\ntheorem t : True := trivial", "True", "t", "heartbeats"),
+        (f"set_option autoImplicit false\nvariable (h : {SUM} = 0)\nset_option maxHeartbeats 1",
+         "theorem t : True := trivial", "True", "t", "heartbeats"),
+        ("set_option autoImplicit false\nset_option maxRecDepth 40",
+         f"set_option maxRecDepth 512 in\ntheorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t", "maximum recursion depth"),
+        ("set_option autoImplicit false\nset_option maxRecDepth 40",
+         f"theorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t", "maximum recursion depth"),
+    ]
+
+    def test_the_statement_is_elaborated_with_the_header_options(self):
+        self.assert_variable_cases(self.HEADER_OPTIONS)
+
+    def test_header_variables_are_checked_in_the_scope_they_are_declared_in(self):
+        self.assert_variable_cases(self.VARIABLE_SCOPES)
+
+    def test_header_variable_commands_are_each_checked_as_lean_checks_them(self):
+        self.assert_variable_cases(self.VARIABLE_COMMANDS)
+
+    # Headers where one pass over several `variable` commands' binders, or the statement's elaboration of them, is not
+    # what Lean's check of each command does. The verdicts are stock Lean's, with and without the check of the statement
+    # after the proof. A binder update splits `(a b c : Nat)` into a binder for each name, after which one pass counted
+    # the binders by command wrongly: it checked no boundary where Lean reports the problem left stuck (B771), and
+    # reported an error that `#guard_msgs` dropped (B772). A notation that names a section variable reads it in its own
+    # command's check, where Lean gives the variables before it, and not in the checks after it (B773). Where
+    # `autoImplicit` is on, Lean settles a command's postponed problems after its binders, where an unknown name is an
+    # error, not a variable (B774). Each check, and the statement's, is one level of recursion depth into a command: the
+    # sum needs 123 there, and one pass and the statement accepted it at 122 (B775).
+    AF = "set_option autoImplicit false\n"
+    AT = "set_option autoImplicit true\n"
+    TRIVIAL = ("theorem t : True := trivial", "True", "t")
+    RAISED = ("set_option maxRecDepth 512 in\ntheorem t : True := trivial", "True", "t")
+    VARIABLE_PASSES = [
+        (AF + "variable (a b c : Nat) (h : ∀ x : _, x = default)\nvariable (h2 : h (0 : Nat) = h 0)\nvariable {a b c}",
+         *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat) (h : ∀ x : _, x = default)\nvariable (h2 : match h (0 : Nat) with | _ => True) "
+         "(z : Nat)\nvariable {a b}\ndef foo : Nat := 1", *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat) (h : ∀ x, x = 1)\nvariable (h2 : match h (1 : Int) with | _ => True) (z : Nat)\n"
+         "variable {a b}", *TRIVIAL, "Application type mismatch"),
+        (AF + "variable (a b c : Nat)\nvariable (h : a = b)\nvariable {a b c}", *TRIVIAL, None),
+        (AF + "variable (a b : Nat)\nvariable {a} (h : ∀ x : _, x = default)\nvariable (h2 : h (0 : Nat) = h 0)",
+         *TRIVIAL, "typeclass instance problem is stuck"),
+        (AF + "variable (a b : Nat)\nvariable {a} (h : a = b)\nvariable (k : h = h)", *TRIVIAL, None),
+        (AF + "#guard_msgs (drop error) in\nvariable {x y : (NoSuch : Type)}\nvariable (x)", *TRIVIAL, None),
+        (AF + "#guard_msgs (drop error) in\nvariable (x y : (NoSuch : Type))\nvariable {y} (z : Nat)", *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal notation "N" => n\nvariable (h : N = N)', *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal macro "N" : term => `(n)\nvariable (h : N = N)', *TRIVIAL, None),
+        (AF + 'variable (n : Nat)\nlocal notation "N" => n\nvariable (h : N = N)\nvariable (k : h.symm = h.symm)',
+         *TRIVIAL, None),
+        (AF + 'variable (R : Type) [Add R]\nlocal notation "R2" => R × R\nvariable (f : R2 → R2)', *TRIVIAL, None),
+        (AT + "variable (n := 1) (h : match n with | _ => β)", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (n := 1) (h : match n with | _ => β)\ndef foo : Nat := 1", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (m : Nat)\nvariable (n := 1) (h : match n with | _ => β)", *TRIVIAL, "Unknown identifier `β`"),
+        (AT + "variable (m : Nat)\nvariable (x : α)", *TRIVIAL, None),
+    ]
+    for depth, error in ((122, "maximum recursion depth"), (123, None)):
+        limit = AF + f"set_option maxRecDepth {depth}\n"
+        VARIABLE_PASSES += [
+            (limit + f"section\nvariable (h : {SUM} = 0)\nend", *RAISED, error),
+            (limit + f"variable (h : {SUM} = 0)", *RAISED, error),
+            (limit + f"variable (m : Nat)\nvariable (h : {SUM} = 0)", *RAISED, error),
+            (limit.rstrip("\n"), f"set_option maxRecDepth 512 in\ntheorem t : {SUM} = 0 := rfl", f"{SUM} = 0", "t",
+             error),
+        ]
+    del depth, error, limit
+
+    def test_header_variable_checks_are_leans_where_one_pass_differs(self):
+        self.assert_variable_cases(self.VARIABLE_PASSES)
+
+    # With the linters, a header's `variable` commands are linted as Lean lints them where it checks them, so a warning
+    # of theirs is an error under `warningAsError`, as it is in `lean`; checked after the header, they were not (B776).
+    LINTED_VARIABLES = [
+        (AF + "set_option warningAsError true\nvariable (h : (fun x : Nat => (0 : Nat)) = fun _ => 0)", *TRIVIAL,
+         "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (n : Nat)\nvariable (h : (fun x : Nat => n) = fun _ => n)\n"
+         "variable (k : Nat)", *TRIVIAL, "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (h : ∀ (none : Option Nat), none = none)", *TRIVIAL,
+         "resembles constructor"),
+        (AF + "set_option warningAsError true\ndef foo (n : Nat) : Nat := (fun x : Nat => n) 0", *TRIVIAL,
+         "is not explicitly referenced"),
+        (AF + "set_option warningAsError true\nvariable (n : Nat)\nvariable (h : n = n)", *TRIVIAL, None),
+    ]
+
+    def test_header_variables_are_linted_with_the_linters(self):
+        # The pool's `--linters`; the resident checker has no such option.
+        self.assert_variable_cases(self.LINTED_VARIABLES, "--linters", resident=False)
+
+    def assert_variable_cases(self, cases, *args, resident=True):
+        for capacity in ((0, 8) if resident else ()):
+            server = self.server(capacity, *args)
+            for _ in range(2):
+                for case in cases:
+                    header, command, statement, target, error = case
+                    row = {**request(command, statement, header=header), "target": target}
+                    self.assert_variable_scope(server.send(row), error, (capacity, case))
+        rows = [{**request(command, statement, header=header), "target": target, "id": f"{i}-{k}"}
+                for k in range(2) for i, (header, command, statement, target, _) in enumerate(cases)]
+        with tempfile.TemporaryDirectory() as scratch:
+            run = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--imports", "Init", "--jobs", "1",
+                                  "--spares", "0", "--no-pin", "--scratch", scratch, *args],
+                                 input="".join(json.dumps(r) + "\n" for r in rows),
+                                 capture_output=True, text=True, env=ENV, timeout=120)
+        self.assertIn(run.returncode, (0, 1), run.stderr)
+        answers = {a["id"]: a for a in map(json.loads, run.stdout.splitlines())}
+        self.assertEqual(set(answers), {r["id"] for r in rows})
+        for row in rows:
+            case = cases[int(row["id"].split("-")[0])]
+            self.assert_variable_scope(answers[row["id"]], case[4], ("pool", case))
+
     def test_invalid_header_proof_is_replayed_on_every_hit(self):
         header = '''open Lean Elab Command
 run_cmd do

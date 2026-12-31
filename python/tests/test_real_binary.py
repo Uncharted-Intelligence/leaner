@@ -438,6 +438,11 @@ def test_sorry_is_reported_and_refused_under_strict() -> None:
         cheat = server.apply(server.init("theorem lt_py_false2 : 2 + 2 = 5 := by"), "sorry")
         assert cheat.done, "sorry does leave no goals"
         assert cheat.used_sorry and "sorryAx" in cheat.axioms
+        # Reported `proved`, as Lean compiles it with a warning, and not a proof a search counts (B583).
+        assert cheat.proved and not cheat.is_complete
+        assert cheat.rejection == "no goals left, but the proof depends on sorryAx"
+        step = server.try_apply(server.init("theorem lt_py_false3 : 2 + 2 = 5 := by"), "sorry")
+        assert step.out_of_goals and not step.closed_the_proof
 
         real = server.apply(server.init("theorem lt_py_real (n : Nat) : n + 0 = n := by"), "simp")
         assert real.proved and real.bad_axioms == ()
@@ -451,6 +456,36 @@ def test_sorry_is_reported_and_refused_under_strict() -> None:
         assert not mid.done
         end = server.apply(mid, "exact hq")
         assert end.done and end.used_sorry
+
+
+@needs_real
+def test_an_axiom_a_step_declares_is_reported_and_refused_under_strict() -> None:
+    """A step's code can declare an axiom with its goal as the type and close the goal with it.
+
+    Lean accepts that, so the proof is `proved` and uses no `sorry`; the state says
+    `declared_axiom`, which a search that counts proofs must refuse too, and `strict`
+    refuses the step.
+    """
+    from leaner import LeanerRequestError
+
+    by_axiom = (
+        "run_tac do\n  let g ← Lean.Elab.Tactic.getMainGoal\n"
+        "  let ty ← Lean.instantiateMVars (← g.getType)\n"
+        "  Lean.addDecl (.axiomDecl { name := `lt_py_ax, levelParams := [], type := ty, isUnsafe := false })\n"
+        "  g.assign (Lean.mkConst `lt_py_ax)"
+    )
+    with TacticServer(heartbeats=400_000, timeout_s=60, strict=True) as server:
+        with pytest.raises(LeanerRequestError):
+            server.apply(server.init("theorem lt_py_false3 : 2 + 2 = 5 := by"), by_axiom)
+    with TacticServer(heartbeats=400_000, timeout_s=60) as server:
+        cheat = server.apply(server.init("theorem lt_py_false4 : 2 + 2 = 5 := by"), by_axiom)
+        assert cheat.proved and not cheat.used_sorry and cheat.declared_axiom
+        assert cheat.rejection == "no goals left, but the proof rests on an axiom that it declared"
+        step = server.apply_many(server.init("theorem lt_py_false5 : 2 + 2 = 5 := by"),
+                                 [by_axiom.replace("lt_py_ax", "lt_py_ax5")])[0]
+        assert step.is_complete and not step.closed_the_proof, "a search must not count it (B583)"
+        real = server.apply(server.init("theorem lt_py_real2 (n : Nat) : n + 0 = n := by"), "simp")
+        assert real.proved and not real.declared_axiom and real.rejection is None
 
 
 @needs_real

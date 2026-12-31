@@ -27,4 +27,5 @@ costs_at_most% 1200 theorem t0 : True := trivial
 costs_at_most% 1109 theorem t1 : True := trivial
 costs_at_most% 1111 theorem t2 : True := by trivial
 costs_at_most% 3764 theorem t3 (p q : Prop) (h : p ∧ q) : q ∧ p := ⟨h.2, h.1⟩
-costs_at_most% 2093 example : True := trivial
+-- The largest count is 2093, but the moment the task of an `example` ends moves it by up to 3, in Lean too (B794).
+costs_at_most% 2096 example : True := trivial

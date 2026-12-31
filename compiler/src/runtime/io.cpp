@@ -1556,37 +1556,56 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
 
 /* Leaner (B294): a task started while a checked elaboration logs its charges, or by a task that belongs to one, belongs
    to that elaboration, so that a heartbeat limit's overflow in it counts for that elaboration only (`runtime/turbo.c`).
-   Without an owner (always in plain `lean`) a task is started as in Lean. */
+   Leaner (B978): a task runs with the `infoTreesLeftOut` flag of the thread that started it (`runtime/turbo.c`), as a
+   task that `Core.wrapAsync` makes does (`Lean.Turbo.withInfoTreesLeftOutOf`): where the checker leaves out of a text
+   the info trees that `lean` has, a task that the text's code started by hand (`IO.asTask` of a monad that it runs
+   itself) ran on another thread with the flag unset, and its tactics kept the goals they solved where `lean`'s, whose
+   copy of the state has the trees, drop them. Without an owner and with the flag unset (always in plain `lean`) a task
+   is started as in Lean, and runs with the flag of the thread that runs it, as a `sync` map does on the thread that
+   resolves what it maps (B987). */
 extern "C" uint64_t lean_turbo_charge_owner(void);
 extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
+extern "C" uint8_t lean_turbo_info_trees_left_out(void);
+extern "C" uint8_t lean_turbo_swap_info_trees_left_out(uint8_t left_out);
 
 namespace {
+/* What a task takes from the thread that started it, `tag` = 2 * owner + flag: its owner, where it has one, and the
+   flag, each set for the task's length. */
 struct turbo_owned_task_scope {
-    uint64_t m_previous;
-    explicit turbo_owned_task_scope(b_obj_arg owner) : m_previous(lean_turbo_swap_charge_owner(lean_unbox(owner))) {}
-    ~turbo_owned_task_scope() { lean_turbo_swap_charge_owner(m_previous); }
+    uint64_t m_owner;
+    uint64_t m_previous_owner = 0;
+    uint8_t m_previous_left_out;
+    explicit turbo_owned_task_scope(b_obj_arg tag) : m_owner(lean_unbox(tag) >> 1) {
+        if (m_owner != 0) m_previous_owner = lean_turbo_swap_charge_owner(m_owner);
+        m_previous_left_out = lean_turbo_swap_info_trees_left_out(lean_unbox(tag) & 1);
+    }
+    ~turbo_owned_task_scope() {
+        lean_turbo_swap_info_trees_left_out(m_previous_left_out);
+        if (m_owner != 0) lean_turbo_swap_charge_owner(m_previous_owner);
+    }
 };
 }
 
-/* {α : Type} (act : BaseIO α) (owner : USize) (_ : IO.RealWorld) : α */
-static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg owner, obj_arg) {
-    turbo_owned_task_scope scope(owner);
+/* {α : Type} (act : BaseIO α) (tag : USize) (_ : IO.RealWorld) : α */
+static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg tag, obj_arg) {
+    turbo_owned_task_scope scope(tag);
     object_ref r(apply_1(act, io_mk_world()));
     return object_ref(r.raw(), true).steal();
 }
 
-/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts, the closure
-   of `owned_fn` (arity 3) on `f` and that owner. */
+/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts or the
+   thread's `infoTreesLeftOut` is set, the closure of `owned_fn` (arity 3) on `f` and what the task takes from it. */
 static object * turbo_task_closure(void * fn, void * owned_fn, obj_arg f) {
     uint64_t owner = lean_turbo_charge_owner();
-    if (owner == 0) {
+    uint8_t left_out = lean_turbo_info_trees_left_out();
+    if (owner == 0 && left_out == 0) {
         object * c = lean_alloc_closure(fn, 2, 1);
         lean_closure_set(c, 0, f);
         return c;
     }
     object * c = lean_alloc_closure(owned_fn, 3, 2);
     lean_closure_set(c, 0, f);
-    lean_closure_set(c, 1, lean_box(owner));
+    lean_closure_set(c, 1, lean_box(owner * 2 + (left_out != 0)));
     return c;
 }
 
@@ -1603,9 +1622,9 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
     return object_ref(r.raw(), true).steal();
 }
 
-/* {α β : Type} (f : α → BaseIO β) (owner : USize) (a : α) : β */
-static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg owner, obj_arg a) {
-    turbo_owned_task_scope scope(owner);
+/* {α β : Type} (f : α → BaseIO β) (tag : USize) (a : α) : β */
+static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg tag, obj_arg a) {
+    turbo_owned_task_scope scope(tag);
     object_ref r(apply_2(f, a, io_mk_world()));
     return object_ref(r.raw(), true).steal();
 }

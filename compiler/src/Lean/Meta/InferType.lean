@@ -200,7 +200,9 @@ private def inferMVarType (mvarId : MVarId) : MetaM Expr := do
 
 private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
   match (← getLCtx).find? fvarId with
-  | some d => return d.type
+  | some d =>
+    noteDeclRead (← getOptions) d (← getMCtx)
+    return d.type
   | none   => fvarId.throwUnknown
 
 @[inline] private def checkInferTypeCache (e : Expr) (inferType : MetaM Expr) : MetaM Expr := do
@@ -210,12 +212,23 @@ private def inferFVarType (fvarId : FVarId) : MetaM Expr := do
   else
     let key ← mkExprConfigCacheKey e
     match (← get).cache.inferType.find? key with
-    | some type => return type
+    | some type =>
+      noteFound 0 key
+      return type
     | none =>
       Core.checkInterrupted
+      let asked ← instancesAsked
+      let outer ← enterKept
+      let begun ← beginToFind
       let type ← inferType
+      leaveKept outer
       unless type.hasMVar do
+        -- Leaner: what it was written under (`noteCacheWriting`, B733).
+        noteCacheWriting 0
         modifyInferTypeCache fun c => c.insert key type
+        noteCacheWritten 0
+        noteCacheAsked 0 asked
+        noteKept 0 key begun
       return type
 
 /--
@@ -233,9 +246,8 @@ because it overrides unrelated configurations.
     else
       withConfig (fun cfg => { cfg with beta := true, iota := true, zeta := true, zetaHave := true, zetaDelta := true, proj := .yesWithDelta, etaStruct := .all }) x
 
-set_option compiler.ignoreBorrowAnnotation true in
-@[export lean_infer_type]
-def inferTypeImp (e : Expr) : MetaM Expr :=
+/-- `inferTypeImp`, found here. -/
+private def inferTypeByLean (e : Expr) : MetaM Expr :=
   let rec infer (e : Expr) :  MetaM Expr := do
     match e with
     | .const c []    => inferConstType c []
@@ -252,6 +264,66 @@ def inferTypeImp (e : Expr) : MetaM Expr :=
     | .lam ..        => checkInferTypeCache e (inferLambdaType e)
     | .letE ..       => checkInferTypeCache e (inferLambdaType e)
   withIncRecDepth <| withInferTypeConfig (infer e)
+
+/-- The type of `e`, found natively (`library/infer_type.h`): the very term that `inferTypeByLean` returns, or `.bvar 0`
+where that is to find it, as it takes more than reading what the imports and the contexts declare, or throws.
+`zetaDelta`: 1 if variables with a value are unfolded by name, plus 2 if those unfolded are recorded. -/
+@[extern "lean_turbo_infer_type"]
+private opaque inferNative (e : @& Expr) (zetaDelta : UInt8) (config : UInt64) (lctx : @& LocalContext)
+    (s : @& IO.Ref Meta.State) (cs : @& IO.Ref Core.State) (options : @& Options) (depth maxDepth : @& Nat) :
+    BaseIO Expr
+
+/-- Asked right after `inferNative`: the key of the configuration under which what it found is to be kept, or 0 where it
+is kept already, or is not to be. With its highest bit set, the types of parts of the term are to be kept too
+(`inferredParts`), and with the next one only these. -/
+@[extern "lean_turbo_inferred_under"]
+private opaque inferredUnder : BaseIO UInt64
+
+/-- Parts of the term that `inferNative` was asked about, each followed by its type: those that `inferTypeByLean` would
+have kept, and whose type was read off a variable's declaration. It finds them again when the variable is declared anew
+(`replaceLocalDeclDefEq`), or when a metavariable in its type loses the value that it had, so that it must find them after
+a native answer too. A part whose type follows from what the cache holds is not among them: it follows from that again.
+-/
+@[extern "lean_turbo_inferred_parts"]
+private opaque inferredParts : BaseIO (Array Expr)
+
+/-- Keeps the types of `inferredParts` as `checkInferTypeCache` does. What this counts was charged with the answer. -/
+@[noinline] private def keepInferredParts (configKey : UInt64) : MetaM Unit := do
+  let start ← IO.getNumHeartbeats
+  let parts ← inferredParts
+  noteCacheWriting 0
+  for i in [0:parts.size / 2] do
+    modifyInferTypeCache fun c => c.insert (mkExprConfigCacheKeyAt parts[2 * i]! configKey) parts[2 * i + 1]!
+  noteCacheWritten 0
+  IO.setNumHeartbeats start
+
+/-- Keeps the type of `e` as `checkInferTypeCache` does, under the configuration that `inferredUnder` tells. -/
+@[noinline] private def keepInferred (e type : Expr) (under : UInt64) : MetaM Unit := do
+  let configKey := under &&& 0x3FFFFFFFFFFFFFFF
+  if under != configKey then keepInferredParts configKey
+  if under &&& 0x4000000000000000 == 0 then
+    let key := mkExprConfigCacheKeyAt e.consumeMData configKey
+    noteCacheWriting 0
+    modifyInferTypeCache fun c => c.insert key type
+    noteCacheWritten 0
+
+set_option compiler.ignoreBorrowAnnotation true in
+@[export lean_infer_type]
+def inferTypeImp (e : Expr) : MetaM Expr := fun ctx s cctx cs => do
+  let asks := match e with
+    | .app .. | .proj .. | .lam .. | .forallE .. | .mdata .. => true
+    | _ => false
+  -- The bootstrap compiler interprets this function, without the native code.
+  if !asks || Internal.isStage0 () || ctx.hasCustomCanUnfoldPredicate then inferTypeByLean e ctx s cctx cs
+  else
+    let zetaDelta : UInt8 := if ctx.trackZetaDelta then (if ctx.zetaDeltaSet.isEmpty then 2 else 3)
+      else if ctx.zetaDeltaSet.isEmpty then 0 else 1
+    let type ← inferNative e zetaDelta ctx.nativeConfigKey ctx.lctx s cs cctx.options cctx.currRecDepth cctx.maxRecDepth
+    if type matches .bvar 0 then inferTypeByLean e ctx s cctx cs
+    else
+      let under ← inferredUnder
+      if under != 0 then keepInferred e type under ctx s cctx cs
+      return type
 
 /--
 Return `LBool.true` if given level is always equivalent to universe level zero.

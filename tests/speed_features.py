@@ -3,18 +3,52 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
 
 def request(i="proof", cmd="theorem proof : True := by trivial", **kw):
     return dict(id=i, cmd=cmd, target="proof", statement="True", **kw)
+
+
+# A header whose term elaborators build deep terms directly: `deepAnd% n t` is `t` under `n` layers of `And True _`,
+# and `deepPf% n p` its proof from `p` (B798-B800).
+DEEP = ("universe u\n"
+        "open Lean Elab Term Meta in\n"
+        "elab \"deepAnd% \" n:num t:term : term => do\n"
+        "  let mut e ← elabType t\n"
+        "  for _ in [0:n.getNat] do\n"
+        "    e := mkApp2 (mkConst ``And) (mkConst ``True) e\n"
+        "  return e\n"
+        "open Lean Elab Term Meta in\n"
+        "elab \"deepPf% \" n:num t:term : term => do\n"
+        "  let mut p ← elabTerm t none\n"
+        "  let mut ty ← instantiateMVars (← inferType p)\n"
+        "  for _ in [0:n.getNat] do\n"
+        "    p := mkApp4 (mkConst ``And.intro) (mkConst ``True) ty (mkConst ``True.intro) p\n"
+        "    ty := mkApp2 (mkConst ``And) (mkConst ``True) ty\n"
+        "  return p\n")
+
+
+def deep_row(i, nest, tail="", universe=True):
+    """A target stated as `deepAnd% nest (∀ (α : Sort a), True)`, the statement over `u`; `tail` ends the candidate."""
+    if universe:
+        cmd = (f"theorem proof.{{a}} : deepAnd% {nest} (∀ (α : Sort a), True) := "
+               f"deepPf% {nest} (fun (α : Sort a) => trivial)")
+        statement = f"deepAnd% {nest} (∀ (α : Sort u), True)"
+    else:
+        cmd = f"theorem proof : deepAnd% {nest} True := deepPf% {nest} trivial"
+        statement = f"deepAnd% {nest} True"
+    return dict(request(i, cmd + tail, header=DEEP), statement=statement)
 
 
 # A header (review-m24 F3) where a remembered instance failure is charged its first, cold cost inside a later search,
@@ -32,6 +66,83 @@ F3_DEFS = ("@[reducible] def rep : Nat → List Nat\n  | 0 => []\n  | n+1 => 0 :
 F3_FIS = ("set_option synthInstance.maxHeartbeats 60 in\ntheorem target : True := by\n"
           "  have _w : W ∧ True := ⟨inferInstance, trivial⟩\n  fail_if_success have _q : Q := inferInstance\n"
           "  trivial\n")
+
+
+# A library (B402) whose search for `B α` poses `C α` while `B α` is still being searched: `c_of_b`, tried first,
+# waits for `B α`, and `c_of_a` answers. A search for `E α` poses `C α` with nothing pending, and `c_of_b` answers
+# there. `lean` finds `E α` through `c_of_b` and `B α` through `c_of_a`, whatever it elaborated before.
+ORDER_LIB = ("import Lean\nclass Base (α : Type) : Prop\nclass A (α : Type) : Prop\nclass B (α : Type) : Prop\n"
+             "class C (α : Type) : Prop\nclass E (α : Type) : Prop\n"
+             "instance c_of_a {α : Type} [A α] : C α := ⟨⟩\n"
+             "instance c_of_b {α : Type} [B α] : C α := ⟨⟩\n"
+             "instance b_of_base {α : Type} [Base α] : B α := ⟨⟩\n"
+             "instance b_of_c {α : Type} [C α] : B α := ⟨⟩\n"
+             "instance e_of_c {α : Type} [C α] : E α := ⟨⟩\n")
+ORDER_FIRST = "theorem first (α : Type) [Base α] [A α] : B α := inferInstance\n"
+
+
+def order_probe(name, cls, through):
+    """A theorem whose proof fails unless the instance of `cls α` it finds is made with `through`."""
+    return (f"open Lean Meta Elab Tactic in\ntheorem {name} (α : Type) [Base α] [A α] : True := by\n"
+            "  run_tac do\n"
+            f"    let i ← synthInstance (mkApp (mkConst ``{cls}) (← getLocalDeclFromUserName `α).toExpr)\n"
+            f"    unless (i.getArg! 1).getAppFn.isConstOf ``{through} do\n"
+            f"      throwError \"{cls} α through {{i.getArg! 1}}\"\n"
+            "  trivial\n")
+
+
+ORDER_SECOND = order_probe("second", "E", "c_of_b")
+ORDER_THIRD = order_probe("third", "B", "c_of_a")
+
+# A module where `Goal α` first tries `goalDeep`, whose subgoal `Deep α` fails only once the chain of `Deep` subgoals
+# as deep as `α` fails, then `goalAny`; `nest% n` is `UInt8` inside `n` alternating `Array`s and `List`s, so that a
+# candidate elaborates deep types from short text.
+CHARGES_LIB = ("class Deep (α : Type) : Prop\nclass Goal (α : Type) : Prop\n"
+               "instance deepList {α : Type} [Deep α] : Deep (List α) := ⟨⟩\n"
+               "instance deepArray {α : Type} [Deep α] : Deep (Array α) := ⟨⟩\n"
+               "instance goalAny {α : Type} : Goal α := ⟨⟩\n"
+               "instance goalDeep {α : Type} [Deep α] : Goal α := ⟨⟩\n"
+               "syntax \"nest% \" num : term\n"
+               "macro_rules\n"
+               "  | `(nest% $n) => do\n"
+               "    let k := n.getNat\n"
+               "    if k == 0 then `(UInt8) else\n"
+               "    let m := Lean.Syntax.mkNumLit (toString (k - 1))\n"
+               "    if k % 2 == 1 then `(Array (nest% $m)) else `(List (nest% $m))\n")
+
+
+# A tactic of the text's own that `deriving DecidableEq`'s script runs, through `macro_rules` on `subst`: `{}` is
+# `expect_unpruned` or `expect_pruned`, which reads the goals after `push_solved` adds one that it solved (B951, B952).
+DERIVING_TACTICS = ('open Lean Elab Tactic Meta in\n'
+                    'elab "push_solved" : tactic => do\n'
+                    '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n'
+                    '  m.mvarId!.assign (mkNatLit 0)\n'
+                    '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                    'open Lean Elab Tactic in\n'
+                    'elab "expect_unpruned " t:tactic : tactic => do\n'
+                    '  evalTactic t\n'
+                    '  if (← getGoals).length < 2 then throwError "the solved goal was pruned"\n\n'
+                    'open Lean Elab Tactic in\n'
+                    'elab "expect_pruned " t:tactic : tactic => do\n'
+                    '  evalTactic t\n'
+                    '  if (← getGoals).length ≥ 2 then throwError "the solved goal was kept"\n\n')
+DERIVING_OVERRIDE = 'macro_rules\n  | `(tactic| subst $hs*) => `(tactic| {} push_solved)\n\n'
+DERIVING = 'inductive T where\n  | mk (n : Nat)\n  deriving DecidableEq\n\ntheorem t : True := trivial'
+
+# A trusted header whose tactic `goals_after_push` makes a term of the number of goals after `push_solved` adds one that
+# it solved: 1 where the solved goal is dropped, 2 where it is kept (B961).
+STATEMENT_TACTICS = ('open Lean Elab Tactic Meta in\n'
+                     'elab "push_solved" : tactic => do\n'
+                     '  let m ← mkFreshExprMVar (some (mkConst ``Nat))\n'
+                     '  m.mvarId!.assign (mkNatLit 0)\n'
+                     '  setGoals ((← getGoals) ++ [m.mvarId!])\n\n'
+                     '-- The number of goals that a tactic leaves after `push_solved`: 1 where the solved goal is '
+                     'dropped, 2 where it is kept.\n'
+                     'open Lean Elab Tactic in\n'
+                     'elab "goals_after_push" : tactic => do\n'
+                     '  let g ← getMainGoal\n'
+                     '  evalTactic (← `(tactic| push_solved))\n'
+                     '  g.assign (mkNatLit (← getGoals).length)\n\n')
 
 
 class Server:
@@ -97,6 +208,90 @@ def batch(rows, *args, env=None, status=0):
         return [json.loads(line) for line in p.stdout.splitlines()]
 
 
+# What lets checked text set the options Leaner adds, which it does not know otherwise, as Lean does not (B734).
+ADDED_OPTIONS = {"LEANER_ADDED_OPTIONS": "1"}
+
+# B887: requests whose workers each end once they have answered, and the file descriptors the pool may have:
+# before the fix, two more stayed open for each worker that ended.
+FD_ROWS, FD_LIMIT = 60, 64
+
+# B891: a library that, loaded into a pool (`DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`), ends any process forked from it when
+# that process opens a path ending in $DIE_OPENING, after writing the path to $DIE_MARK.
+FAULTS_C = r"""/* A process forked from the one that loaded this library ends when it opens a path that ends in $DIE_OPENING,
+   and fails to open one that ends in $FAIL_OPENING, as out of file descriptors. A process that the first one forked ends
+   at its first fork(2) with $DIE_FORKING set, and cannot fork with $FAIL_FORKING set. Each time, it writes the path, or
+   `fork`, to $DIE_MARK. */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static pid_t first;
+__attribute__((constructor)) static void remember(void) { first = getpid(); }
+
+static void note(const char *what) {
+  const char *mark = getenv("DIE_MARK");
+  if (mark) { FILE *f = fopen(mark, "a"); if (f) { fprintf(f, "%s\n", what); fclose(f); } }
+}
+
+static int ends_with(const char *path, const char *end) {
+  if (!end || !*end || !path) return 0;
+  size_t n = strlen(path), m = strlen(end);
+  return n >= m && strcmp(path + n - m, end) == 0;
+}
+
+/* -1, with errno set, for an open that is to fail. */
+static int fault_at_open(const char *path) {
+  if (getpid() == first) return 0;
+  if (ends_with(path, getenv("DIE_OPENING"))) { note(path); _exit(9); }
+  if (ends_with(path, getenv("FAIL_OPENING"))) { note(path); errno = EMFILE; return -1; }
+  return 0;
+}
+
+/* -1, with errno set, for a fork that is to fail. */
+static int fault_at_fork(void) {
+  if (getpid() == first || getppid() != first) return 0;
+  if (getenv("DIE_FORKING")) { note("fork"); _exit(9); }
+  if (getenv("FAIL_FORKING")) { note("fork"); errno = EAGAIN; return -1; }
+  return 0;
+}
+
+#ifdef __APPLE__
+static int open_or_fault(const char *path, int flags, ...) {
+  int mode = 0;
+  if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
+  if (fault_at_open(path) < 0) return -1;
+  return open(path, flags, mode);
+}
+static pid_t fork_or_fault(void) { return fault_at_fork() < 0 ? -1 : fork(); }
+__attribute__((used)) static struct { const void *replacement, *replacee; } interpose[]
+  __attribute__((section("__DATA,__interpose"))) = {
+    { (const void *)open_or_fault, (const void *)open },
+    { (const void *)fork_or_fault, (const void *)fork } };
+#else
+static int forward(const char *name, const char *path, int flags, va_list ap) {
+  int mode = (flags & O_CREAT) ? va_arg(ap, int) : 0;
+  if (fault_at_open(path) < 0) return -1;
+  int (*real)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, name);
+  return real(path, flags, mode);
+}
+int open(const char *path, int flags, ...) { va_list ap; va_start(ap, flags); int r = forward("open", path, flags, ap); va_end(ap); return r; }
+int open64(const char *path, int flags, ...) { va_list ap; va_start(ap, flags); int r = forward("open64", path, flags, ap); va_end(ap); return r; }
+pid_t fork(void) {
+  if (fault_at_fork() < 0) return -1;
+  pid_t (*real)(void) = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+  return real();
+}
+#endif
+"""
+
+
 def write_graph(directory, decls):
     """Writes the files `--mode dag` writes (Engine/Dag.lean) for declarations given as (name, kind, levels, type,
     value), the terms in kernel mode's wire format; only the forms the tests use."""
@@ -153,6 +348,23 @@ def write_graph(directory, decls):
     (path / "levels.tsv").write_text("".join(l + "\n" for l in levels))
     (path / "levelargs.tsv").write_text("".join(f"{a}\n" for a in level_args))
     (path / "decls.tsv").write_text("".join(rows))
+
+
+def anonymous_mvars(errors):
+    """`errors` with the numbers of anonymous metavariables (`?m.14`) left out: they count the metavariables made before
+    in the process that elaborated the message, which differs when another process or the join elaborated a block."""
+    return [re.sub(r"\?m\.[0-9]+", "?m", e) for e in errors]
+
+
+def traced_batch(rows, *args, env=None):
+    """`batch` under the block helpers' trace (`LEANER_PB_TRACE`): the verdicts, and the processes' standard error,
+    where the trace says which process claimed each block and what became of the reports."""
+    with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+        p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "2", "--scratch", scratch, *args],
+                           input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                           timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2", LEANER_PB_TRACE="1", **(env or {})))
+        assert p.returncode == 0, p.stderr + p.stdout
+        return [json.loads(line) for line in p.stdout.splitlines()], p.stderr
 
 
 class SpeedFeatures(unittest.TestCase):
@@ -248,6 +460,50 @@ class SpeedFeatures(unittest.TestCase):
             server.send(request("read"))
             self.assertTrue(server.receive()["ok"])
 
+    def test_a_text_that_is_no_string_is_refused(self):
+        # A `header` that was no string, such as a list of lines, was dropped without a word, and the statement was
+        # checked in another scope than its caller set: the first request below was accepted with its header unread.
+        # A `cmd`, `statement` or `target` that was no string was refused for another reason (no declaration, a
+        # missing statement). As a `deadline_ms` that is no number is, a text that is no string is refused under the
+        # request's id, in a batch, a stream and a race and by `lean --turbo regular`; `null` is no text (B457).
+        proof = "theorem proof : True := trivial"
+        rows = [dict(request("list_header", proof), header=["open Nat"]), dict(request("number_header", proof), header=5),
+                dict(request("null_header", proof), header=None), dict(request("number_statement", proof), statement=5),
+                dict(request("object_target", proof), target={"name": "proof"}), dict(request("number_cmd"), cmd=5),
+                request("fine", proof)]
+        refused = {"list_header": "header", "number_header": "header", "number_statement": "statement",
+                   "object_target": "target", "number_cmd": "cmd"}
+
+        def verify(got, how):
+            self.assertEqual({i: r["ok"] for i, r in got.items()}, {r["id"]: r["id"] not in refused for r in rows},
+                             (how, got))
+            for i, key in refused.items():
+                self.assertIn(f"`{key}` must be a string", got[i]["errors"][0], (how, got[i]))
+        lines = "".join(json.dumps(r) + "\n" for r in rows)
+        for mode in ("pool", "inline", "fork"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--spares", "0",
+                                    "--scratch", scratch, "--mode", mode], input=lines, text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(p.returncode, 0, (mode, p.stderr[-600:]))
+            verify({r["id"]: r for r in map(json.loads, p.stdout.splitlines())}, mode)
+        with Server("--mode", "pool", "--stream", "--spares", "0", "--jobs", "1") as server:
+            got = {}
+            for row in rows:
+                server.send(row)
+                answer = server.receive()
+                got[answer["id"]] = answer
+            verify(got, "stream")
+            server.send(dict(op="race", id="race", target="proof", statement="True", header=["open Nat"],
+                             alternatives=[proof]))
+            got = server.receive()
+            self.assertEqual((got["id"], got["ok"]), ("race", False), got)
+            self.assertIn("`header` must be a string", got["errors"][0], got)
+        p = subprocess.run([LEAN, "-j2", "--turbo", "regular", "--imports", "Lean"], input=lines, text=True,
+                           capture_output=True, timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(p.returncode, 1, p.stderr[-600:])
+        verify({r["id"]: r for r in map(json.loads, p.stdout.splitlines())}, "regular")
+
     def test_a_candidate_may_begin_with_any_comment(self):
         # The pool marked a request it could not read by a comment at the start of its `cmd`, and refused any
         # request whose `cmd` began so: a candidate that begins with that comment was refused unchecked, where
@@ -330,6 +586,24 @@ class SpeedFeatures(unittest.TestCase):
             got = [json.loads(line) for line in p.stdout.splitlines()]
             got = {v["id"]: v["ok"] for v in got if "id" in v}
             self.assertEqual(got, {"req-0": True, "parse-error-1": False, "req-2": True, "req-3": True}, stream)
+
+    def test_a_deadline_the_pool_reads_is_one_its_workers_read(self):
+        # The pool writes a request's `deadline_ms` out in digits for its worker: one of 9,501 digits and `e1000`, which
+        # it reads, came to the worker in 10,501 digits, more than the worker reads. The worker answered it under another
+        # id, the pool ended the worker and gave the request to the next, and so on until no worker was left: every
+        # request after it went unchecked, and a resident pool ended (B632). The worker reads what its pool writes.
+        far = "1" + "0" * 9500 + "e1000"
+        rows = [json.dumps(request("far"))[:-1] + f', "deadline_ms": {far}}}', json.dumps(request("after"))]
+        for stream in ([], ["--stream"]):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                    "--spares", "1", "--scratch", scratch, *stream],
+                                   input="".join(r + "\n" for r in rows), text=True, capture_output=True, timeout=120,
+                                   env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual({i: (r["ok"], r.get("checked", True)) for i, r in got.items()},
+                             {"far": (True, True), "after": (True, True)}, (stream, p.stderr[-800:]))
+            self.assertEqual(p.returncode, 0, (stream, p.stderr[-800:]))
 
     def test_a_number_too_large_to_read_is_refused_and_ends_nothing(self):
         # Lean's JSON parser multiplies a number's exponent out: `1e5000000000` ended the process with an internal panic
@@ -610,6 +884,141 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(all(len(c[1]) == 1 for c in counts[-1].values()), got)
         self.assertTrue(all(c == counts[0] for c in counts), counts)
 
+    def test_a_request_does_not_change_the_instances_another_request_finds(self):
+        # Shared outcomes answered a subgoal without metavariables with the answer an earlier search had found for it,
+        # as instances are canonical. Lean's search finds a subgoal's first answer in the order its table gives, which
+        # depends on the search that poses it, so the answer could be another instance than Lean's search finds there
+        # (`ORDER_LIB`): after `first`, the worker found `E α` through `c_of_a` and rejected `second`, and after
+        # `second`, it found `B α` through `c_of_b` and rejected `third`; each is accepted alone, and `lean` accepts
+        # all three in one file (B402; on Mathlib's 10k, 170 and 172 rows' terms differed from those found without
+        # shared instances in two runs, and 3 between two runs).
+        with tempfile.TemporaryDirectory(prefix="leaner-order-") as lib:
+            (Path(lib) / "Order.lean").write_text(ORDER_LIB)
+            (Path(lib) / "All.lean").write_text("import Order\n" + ORDER_FIRST + ORDER_SECOND + ORDER_THIRD)
+            env = dict(os.environ, LEAN_PATH=lib)
+            for args in (("-o", "Order.olean", "Order.lean"), ("All.lean",)):
+                done = subprocess.run([LEAN, *args], cwd=lib, capture_output=True, text=True, env=env, timeout=120)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            context = "∀ (α : Type) [Base α] [A α], "
+            first = dict(id="first", cmd=ORDER_FIRST, target="first", statement=context + "B α")
+            second = dict(id="second", cmd=ORDER_SECOND, target="second", statement=context + "True")
+            third = dict(id="third", cmd=ORDER_THIRD, target="third", statement=context + "True")
+            for rows in ([second], [third], [first, second], [second, third], [first, second, third]):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", "--imports", "Order",
+                            env={"LEAN_PATH": lib})
+                self.assertEqual({r["id"]: r["ok"] for r in got}, {r["id"]: True for r in rows}, got)
+
+    def test_a_failure_remembered_for_a_subgoal_leaves_the_instance_lean_finds(self):
+        # A subgoal's failure, remembered from an earlier search, let a later search skip the subgoal. Lean's search
+        # for it makes the entries of the subgoals it gets past, and a later consumer in the same search takes their
+        # answers last found first, where it takes a new entry's first found first: `E Unit` (and `E2 Unit`) tries
+        # `[Neg Unit]` first, which needs `Foo Unit ?β` (`Nat`, then `Bool`) and fails further on, then `[D Unit]`,
+        # which needs `Foo Unit ?β` too and gets `Bool` from it in Lean's search, so that `E.val Unit` is 1. After a
+        # search that found `Neg Unit` failing, another request (shared outcomes) or the same one (the run's memo)
+        # skipped it and got `Nat`: 2 was accepted and 1 refused, which `lean` refuses and accepts (B637).
+        header = ("class Foo (α : Type) (β : outParam Type) where\ninstance fooBool : Foo Unit Bool := ⟨⟩\n"
+                  "instance (priority := high) fooNat : Foo Unit Nat := ⟨⟩\nclass Baz (β : Type) where val : Nat\n"
+                  "instance : Baz Bool := ⟨1⟩\ninstance : Baz Nat := ⟨2⟩\nclass Qux (β : Type) where\n"
+                  "instance instC {β : Type} [Foo Unit β] [Baz β] [Qux β] : Neg Unit := ⟨id⟩\n"
+                  "class D (α : Type) where val : Nat\ninstance instD {β : Type} [Foo Unit β] [b : Baz β] : D Unit := ⟨b.val⟩\n"
+                  "class E (α : Type) where val : Nat\ninstance (priority := high) instE1 [Neg Unit] : E Unit := ⟨0⟩\n"
+                  "instance instE2 [d : D Unit] : E Unit := ⟨d.val⟩\nclass E2 (α : Type) where val : Nat\n"
+                  "instance (priority := high) instE1' [Neg Unit] : E2 Unit := ⟨0⟩\n"
+                  "instance instE2' [d : D Unit] : E2 Unit := ⟨d.val⟩\n")
+
+        def row(i, cmd):
+            return dict(id=i, cmd=cmd, target="proof", statement="True", header=header)
+
+        def value(cls, v, after=False):
+            return ("theorem proof : True := by\n" + ("  have := E.val Unit\n" if after else "") +
+                    f"  have h : {cls}.val Unit = {v} := rfl\n  trivial\n")
+
+        first = "theorem proof : True := by\n  have := E.val Unit\n  trivial\n"
+        for v, ok in ((1, True), (2, False)):
+            got = batch([row("first", first), row("second", value("E", v))], "--mode", "pool", "--jobs", "1",
+                        "--spares", "0")
+            self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (v, got))
+            got = batch([row("one", value("E2", v, after=True))], "--mode", "pool", "--jobs", "1", "--spares", "0")
+            self.assertEqual([r["ok"] for r in got], [ok], (v, got))
+
+    def test_a_failure_that_got_past_a_subgoal_leaves_the_instance_lean_finds(self):
+        # A failure whose search took an answer fails for the answers it took, and which a subgoal gets depends on the
+        # table it is searched in: a closed generator stops at its first answer. `Bar Bool` fails as a search of its
+        # own (`M` gets `instMb` first, `N (instMb _)` has no instance, and `instMa` is never tried), and in `R`'s
+        # search, where `Bar Nat` is made before `M` and has no answer yet when `M` is, `M` gets `instMa` and
+        # `Bar Bool` is found: `R.val` is 1 in Lean. A failure reused there skips it and `R.val` is 2. Whatever an
+        # earlier search (`S`'s, or `Bar Bool`'s own) found, `lean`'s verdicts hold, with and without shared outcomes
+        # (S121's review, scenario A; B637 keeps only failures with no answer anywhere below).
+        header = ("class Foo (β : outParam Type) where n : Nat\ninstance fooNat : Foo Nat := ⟨2⟩\n"
+                  "instance (priority := high) fooBool : Foo Bool := ⟨1⟩\nclass Bar (α : Type) where\n"
+                  "class Baz (α : Type) where\nclass M where k : Nat\nclass N (m : M) where\n"
+                  "instance instMa : M := ⟨0⟩\ninstance instQ0 : Bar Nat := ⟨⟩\n"
+                  "instance (priority := high) instMb [Bar Nat] : M := ⟨1⟩\ninstance : N instMa := ⟨⟩\n"
+                  "instance instG [m : M] [N m] : Bar Bool := ⟨⟩\nclass S where val : Nat\n"
+                  "instance instS {β : Type} [f : Foo β] [Bar β] : S := ⟨f.n⟩\nclass R where val : Nat\n"
+                  "instance instR2 {β : Type} [f : Foo β] [Bar β] : R := ⟨f.n⟩\n"
+                  "instance (priority := high) instR1 {β : Type} [Foo β] [Baz β] : R := ⟨0⟩\n")
+
+        def row(i, *lines):
+            return dict(id=i, cmd="theorem proof : True := by\n" + "".join(f"  {l}\n" for l in lines) + "  trivial\n",
+                        target="proof", statement="True", header=header)
+
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            for first in ("have := S.val", "try (have : Bar Bool := inferInstance)"):
+                for v, ok in ((1, True), (2, False)):
+                    check = f"have h : R.val = {v} := rfl"
+                    got = batch([row("first", first), row("second", check)], "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", env=env)
+                    self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (env, first, v, got))
+                    got = batch([row("one", first, check)], "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)
+                    self.assertEqual([r["ok"] for r in got], [ok], (env, first, v, got))
+
+    def test_a_failure_that_saw_an_entry_it_did_not_make_leaves_the_instance_lean_finds(self):
+        # In `R`'s search, `Bar Unit` is posed inside `Bar Bool`'s after `M` got `instMa` there, and fails at
+        # `N' instMa`; posed first by `T`'s search, it makes `M` itself, which gets `instMb instQ0`, and `N'` of that
+        # has an instance: `T.val` is 1 in Lean. A failure kept from `R`'s search skips it and `T.val` is 2, though no
+        # entry of it is in the table when it is skipped (S121's review, scenario B).
+        header = ("class Foo (β : outParam Type) where n : Nat\ninstance fooNat : Foo Nat := ⟨2⟩\n"
+                  "instance (priority := high) fooBool : Foo Bool := ⟨1⟩\nclass Bar (α : Type) where\n"
+                  "class Baz (α : Type) where\nclass Qux (α : Type) where\nclass M where k : Nat\n"
+                  "class N (m : M) where\nclass N' (m : M) where\ninstance instMa : M := ⟨0⟩\n"
+                  "instance instQ0 : Bar Nat := ⟨⟩\ninstance (priority := high) instMb [Bar Nat] : M := ⟨1⟩\n"
+                  "instance : N instMa := ⟨⟩\ninstance : N' (@instMb instQ0) := ⟨⟩\n"
+                  "instance instG' [m : M] [N' m] : Bar Unit := ⟨⟩\n"
+                  "instance instG [m : M] [N m] [Bar Unit] : Bar Bool := ⟨⟩\nclass R where val : Nat\n"
+                  "instance (priority := low) instR0 : R := ⟨7⟩\n"
+                  "instance instR2 {β : Type} [f : Foo β] [Bar β] [Qux β] : R := ⟨f.n⟩\n"
+                  "instance (priority := high) instR1 {β : Type} [Foo β] [Baz β] : R := ⟨0⟩\nclass T where val : Nat\n"
+                  "instance instT2 : T := ⟨2⟩\ninstance (priority := high) instT1 [Bar Unit] : T := ⟨1⟩\n")
+
+        def row(i, *lines):
+            return dict(id=i, cmd="theorem proof : True := by\n" + "".join(f"  {l}\n" for l in lines) + "  trivial\n",
+                        target="proof", statement="True", header=header)
+
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            for v, ok in ((1, True), (2, False)):
+                check = f"have h : T.val = {v} := rfl"
+                got = batch([row("first", "have h : R.val = 7 := rfl"), row("second", check)], "--mode", "pool",
+                            "--jobs", "1", "--spares", "0", env=env)
+                self.assertEqual({r["id"]: r["ok"] for r in got}, {"first": True, "second": ok}, (env, v, got))
+                got = batch([row("one", "have := R.val", check)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                            env=env)
+                self.assertEqual([r["ok"] for r in got], [ok], (env, v, got))
+
+    def test_a_header_definition_made_reducible_changes_no_other_request(self):
+        # The shared scope's guards watched the reducibility of imported declarations only: a candidate that made a
+        # header's definition reducible (`attribute [reducible] MyNat`) found `Neg Nat` through the header's instance
+        # that needs `Inhabited MyNat`, and the next candidate of that header, which `lean` refuses ("failed to
+        # synthesize"), was answered with it (B638).
+        header = "def MyNat : Type := Nat\ninstance instNegNat [Inhabited MyNat] : Neg Nat := ⟨fun n => n⟩\n"
+        search = "theorem proof : True := by\n  have : Neg Nat := inferInstance\n  trivial\n"
+        rows = [dict(id="reducible", cmd="attribute [reducible] MyNat\n" + search, target="proof", statement="True",
+                     header=header),
+                dict(id="plain", cmd=search, target="proof", statement="True", header=header)]
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual({i: r["ok"] for i, r in got.items()}, {"reducible": True, "plain": False}, got)
+        self.assertIn("failed to synthesize", " ".join(got["plain"]["errors"]), got["plain"])
+
     def test_a_pool_short_of_file_descriptors_answers_or_says_so(self):
         # Each worker takes two descriptors of the pool. With too few for all of them the pool stayed without
         # a word, and with just enough it answered and then stayed: to let go of a worker's fifo it opened
@@ -794,6 +1203,271 @@ class SpeedFeatures(unittest.TestCase):
             self.assertTrue(got[0]["ok"], got)
             self.assertEqual(len(list(statements.iterdir())), 1)
 
+    def test_the_target_is_named_in_full_whatever_namespace_the_candidate_leaves_open(self):
+        # Leaner binds the declaration `target` itself, or the candidate's private one of that name, as
+        # `theorem _ : statement := @_root_.target` after the candidate does, which is how the negative corpus's stock
+        # check states it. The docs said `@target`, which inside a `namespace X` the candidate leaves open names
+        # `X.target` (B802): there `lean` refuses `root`, whose `X.proof` proves `1 = 1`, and accepts `inside`.
+        rows = [request("root", "theorem proof : True := trivial\nnamespace X\ntheorem proof : 1 = 1 := rfl"),
+                request("inside", "namespace X\ntheorem proof : True := trivial"),
+                dict(request("full", "namespace X\ntheorem proof : True := trivial"), target="X.proof")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"root": (True, []), "full": (True, []),
+                                   "inside": (False, ["target is not among the declarations added"])}, mode)
+
+    def test_a_target_is_bound_as_lean_elaborates_the_binding(self):
+        # The kernel alone bound the target to the statement, and it unfolds every definition, `@[irreducible]` and
+        # `seal`ed ones included: `theorem proof : 2 + 2 = 4` passed for `f 2 = 4` with `f` irreducible, which `lean`
+        # refuses (`theorem _ : f 2 = 4 := @proof` is a type mismatch) and the docs do not allow (B436). What the
+        # elaborator unfolds, after the candidate's attributes, still passes.
+        irreducible = "@[irreducible] def f (n : Nat) : Nat := n + n\n"
+        restated = "theorem proof : 2 + 2 = 4 := rfl"
+        rows = [
+            request("irreducible", restated, header=irreducible),
+            request("sealed", restated, header="def f (n : Nat) : Nat := n + n\nseal f\n"),
+            request("forall", "theorem proof : ∀ n : Nat, n + n = 2 * n := by omega", header=irreducible),
+            request("own", "@[irreducible] def g : Nat := 2 + 2\ntheorem proof : g = 4 := by unfold g; rfl"),
+            request("unsealed", "attribute [local semireducible] f\n" + restated, header=irreducible),
+            request("plain", restated, header="def f (n : Nat) : Nat := n + n\n"),
+            request("stated", "theorem proof : f 2 = 4 := by unfold f; rfl", header=irreducible),
+        ]
+        statements = {"forall": "∀ n : Nat, f n = 2 * n", "own": "2 + 2 = 4"}
+        rows = [dict(r, statement=statements.get(r["id"], "f 2 = 4")) for r in rows]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch(rows, "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"irreducible": False, "sealed": False, "forall": False, "own": False, "unsealed": True,
+                              "plain": True, "stated": True}, (mode, got))
+            self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
+                             (mode, got["irreducible"]))
+
+    def test_a_target_proving_another_statement_is_refused_before_the_kernel_is_done(self):
+        # The kernel alone decided the binding first, with no limit, however long it took to refuse it: a target
+        # proving another proposition than the statement held its worker until the kernel was done or the check's
+        # time ran out. A Mathlib candidate proving `ord 1 = 0` for `ord 0 = 0` ran into the 300 s limit, which
+        # `lean`'s elaborator refuses in about a second (B783). Here the kernel unfolds `slowCount` for 10 s; the
+        # elaborator refuses both rows at once, as `lean` does.
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        rows = [dict(request("wrong", "theorem proof : 20000001 = 20000001 := rfl", header=slow, deadline_ms=5000),
+                     statement="slowCount 20000000 = 20000000"),
+                dict(request("computed", "theorem proof : 2000000 = 2000000 := rfl", header=slow, deadline_ms=5000),
+                     statement="slowCount 2000000 = 2000000")]
+        for mode in ("pool", "inline", "fork"):
+            for got in batch(rows, "--mode", mode):
+                self.assertEqual((got["ok"], got["timeout"], got["errors"]),
+                                 (False, False, ["target proof does not prove the expected statement"]), (mode, got))
+
+    def test_a_binding_lean_s_default_limits_leave_undecided_is_decided_in_the_candidate_s_below_a_depth_cap(self):
+        # A binding the kernel has not decided within its budget goes to Lean's elaborator first (B783), in the state
+        # the candidate ended in. A candidate that lifts the limits (`maxHeartbeats 0`, `maxRecDepth 100000000`) made
+        # it recurse until the stack overflowed: the pool's worker died, and inline the whole batch ended (`lean`
+        # aborts on `lifted` and `deep` too). The elaborator was then asked within Lean's default limits, and a binding
+        # it did not decide there went to the kernel at two guesses of the universes (B789): the kernel refused
+        # `swapped`, which `lean` binds at `[v, u]`, and `deep`, which it could not reduce (B803). The elaborator now
+        # decides those in the candidate's limits with `maxRecDepth` at most 1,000,000, and a binding it would decide
+        # only deeper is undecided.
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        lifted = "set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
+        swapped = ("set_option maxRecDepth 100000\ntheorem proof.{a, b} : 1000 = 1000 ∧ ∀ (α : Sort (max a b)) "
+                   "(β : Sort a), True := ⟨rfl, fun _ _ => trivial⟩")
+        rows = [dict(request("swapped", swapped, header="universe u v\n" + slow),
+                     statement="slowCount 1000 = 1000 ∧ ∀ (α : Sort (max u v)) (β : Sort v), True"),
+                dict(request("deep", lifted + "theorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                dict(request("lifted", lifted + "theorem proof : 2000001 = 2000001 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after")]
+        deeper = ["binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it"]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["timeout"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"swapped": (True, False, []), "deep": (False, True, deeper),
+                                   "lifted": (False, True, deeper), "after": (True, False, [])}, mode)
+
+    def test_a_binding_without_a_recursion_limit_is_capped_as_a_deeper_one(self):
+        # `maxRecDepth` 0 is no limit in Lean (`withIncRecDepth` stops only at a limit other than 0), and
+        # `set_option maxRecDepth 0` and `unlock_limits` set it. The binding's caps, Lean's default in the pre-check
+        # (B789) and 1,000,000 levels after it (B803), read 0 as below them and kept it: Lean's elaborator recursed
+        # until the stack overflowed, the pool lost a worker and inline the whole batch ended (B868). `lean` overflows
+        # on `zero` and `unlocked` too; Leaner leaves them undecided, as it leaves a binding with the limit lifted, and
+        # binds `shallow`, as `lean` does.
+        slow = "def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n"
+        zero = "set_option maxRecDepth 0\nset_option maxHeartbeats 0\n"
+        rows = [dict(request("shallow", zero + "theorem proof : 1000 = 1000 := rfl", header=slow),
+                     statement="slowCount 1000 = 1000"),
+                dict(request("zero", zero + "theorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after"),
+                dict(request("unlocked", "unlock_limits\ntheorem proof : 2000000 = 2000000 := rfl", header=slow),
+                     statement="slowCount 2000000 = 2000000"),
+                request("after2")]
+        deeper = ["binding not decided: Lean's elaborator would recurse deeper than 1000000 levels for it"]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["timeout"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"shallow": (True, False, []), "zero": (False, True, deeper),
+                                   "after": (True, False, []), "unlocked": (False, True, deeper),
+                                   "after2": (True, False, [])}, mode)
+
+    def test_the_kernel_binds_the_target_in_the_limits_the_candidate_ends_with(self):
+        # `lean`'s kernel checks `theorem _ : statement := @_root_.target`, appended after the candidate, under the
+        # options the candidate ended with, its statement's own type included: it refuses a statement too deep for
+        # their `maxRecDepth`, whatever limits the target was checked in. Leaner's kernel checked the binding under its
+        # own `maxRecDepth` of 1000 and accepted `deep` and `lowered` (B799), which `lean` refuses for deep recursion;
+        # it takes their controls.
+        rows = [deep_row("deep", 10000, universe=False), deep_row("lowered", 2000, universe=False),
+                deep_row("lifted", 10000, universe=False), deep_row("unlowered", 2000, universe=False)]
+        rows[0]["cmd"] = "set_option maxRecDepth 1000 in\n" + rows[0]["cmd"]
+        rows[1]["cmd"] += "\nset_option maxRecDepth 100"
+        rows[2]["cmd"] = "set_option maxRecDepth 1000\n" + rows[2]["cmd"]
+        refused = (False, ["target proof does not prove the expected statement"])
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"deep": refused, "lowered": refused, "lifted": (True, []), "unlowered": (True, [])},
+                             mode)
+
+    def test_the_elaborator_binds_the_target_at_the_depth_lean_s_has_there(self):
+        # `lean` unifies `@_root_.target` with the statement two recursion levels into the appended command; Leaner's
+        # elaborator unified at depth 0, and took targets that `lean` refuses for `maxRecDepth` (B800). With 100 nested
+        # `And`s before the universe, the candidate ending with `maxRecDepth` N, `lean` refuses N up to 103. Below
+        # that depth, at N = 1, `lean` stops before it unifies.
+        rows = [deep_row(f"n{n}", 100, f"\nset_option maxRecDepth {n}") for n in (1, 101, 103, 104)]
+        refused = (False, ["target proof does not prove the expected statement"])
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"n1": refused, "n101": refused, "n103": refused, "n104": (True, [])}, mode)
+
+    def test_a_binding_lean_s_unifier_cannot_finish_within_max_rec_depth_is_refused(self):
+        # A target stated as the statement is, at its universes in order, was bound without asking Lean's
+        # elaborator, since `lean`'s unifier is sure to meet each universe. It meets it a recursion level for each
+        # nesting on the way, so past about 500 nested `And`s, at the default `maxRecDepth` of 512, `lean` refuses the
+        # target; Leaner took it (B798). Such a binding now goes to the elaborator, which binds `n400` and refuses
+        # `n600` and `n1000`, as `lean` does.
+        rows = [deep_row(f"n{n}", n) for n in (100, 400, 600, 1000)]
+        refused = (False, ["target proof does not prove the expected statement"])
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"n100": (True, []), "n400": (True, []), "n600": refused, "n1000": refused}, mode)
+
+    def test_a_target_the_candidate_deprecates_is_refused_under_warning_as_error(self):
+        # `lean` elaborates `@_root_.target` in `theorem _ : statement := @_root_.target` after the candidate, where its
+        # deprecation linter warns of a deprecated target, an error under `warningAsError`. Leaner never elaborated the
+        # name and took the target (B801). The linter is one of Lean's, which the pool runs with `--linters`.
+        deprecated = '@[deprecated "use other" (since := "2026-01-01")] theorem proof : True := trivial\n'
+        rows = [request("error", deprecated + "set_option warningAsError true"), request("warning", deprecated),
+                request("off", deprecated + "set_option warningAsError true\nset_option linter.deprecated false")]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode, "--linters")}
+            self.assertEqual(got, {"error": (False, ["`proof` has been deprecated: use other"]), "warning": (True, []),
+                                   "off": (True, [])}, mode)
+
+    def test_a_target_is_bound_at_the_universes_lean_s_unifier_finds(self):
+        # `lean` checks `theorem _ : statement := @target`: its unifier gives each universe parameter of `@target` a
+        # metavariable, assigns it where it first meets it, postpones `max ?a ?b =?= max u v`, and refuses a target
+        # whose universes it leaves stuck or unassigned. Leaner bound the target at the universes the kernel or a
+        # reading of the two types chose, and asked Lean's elaborator at those: it refused targets `lean` binds at
+        # other universes, and took targets `lean` refuses, which prove the statement at universes of their own (B793).
+        header = ("universe u v\n@[irreducible] def K.{w} (p : Prop) : Prop := (fun (_ : Sort w) => p) PUnit.{w}\n"
+                  "def R.{w} : Prop := (fun (_ : Sort w) => True) PUnit.{w}\n"
+                  "def R2.{w} : Prop := (fun (_ : Sort w) => True) PUnit.{w}\n")
+        not_bound = "target proof does not prove the expected statement"
+        undetermined = "target universe parameters differ from expected statement"
+        def sorts(a, b):
+            return f"∀ (α : Sort {a}) (β : Sort {b}) (x : α) (y : β), x = x ∧ y = y"
+        cases = {
+            # `lean` binds these.
+            "swapped": ("theorem proof.{a, b} : K.{b} True ∧ K.{a} True := by unfold K; exact ⟨trivial, trivial⟩",
+                        "K.{u} True ∧ K.{v} True", None),
+            "in-order": ("theorem proof.{a, b} : K.{a} True ∧ K.{b} True := by unfold K; exact ⟨trivial, trivial⟩",
+                         "K.{u} True ∧ K.{v} True", None),
+            "max-first": ("theorem proof.{a, b} : K.{max a b} True ∧ K.{b} True ∧ K.{a} True := "
+                          "by unfold K; exact ⟨trivial, trivial, trivial⟩",
+                          "K.{max u v} True ∧ K.{u} True ∧ K.{v} True", None),
+            "one-for-two": ("theorem proof.{a} : ∀ (α : Sort (a+1)) (x : α), x = x := fun _ _ => rfl",
+                            "∀ (α : Sort (max (u+1) (v+1))) (x : α), x = x", None),
+            "approximated": ("theorem proof.{a, b} : K.{b} True ∧ ∀ (α : Sort (max a b)) (x : α), x = x := "
+                             "by unfold K; exact ⟨trivial, fun _ _ => rfl⟩",
+                             "K.{u} True ∧ ∀ (α : Sort (max v u)) (x : α), x = x", None),
+            "lowered-enough": (f"theorem proof.{{a, b}} : {sorts('a', 'b')} := fun _ _ _ _ => ⟨rfl, rfl⟩\n"
+                               "set_option maxRecDepth 16", sorts("u", "v"), None),
+            # `lean` refuses these: a universe it commits to first makes the rest differ, or it cannot determine one.
+            "committed": ("theorem proof.{a, b} : R.{b} ∧ K.{a} True ∧ K.{b} True := "
+                          "by unfold K R; exact ⟨trivial, trivial, trivial⟩",
+                          "R.{u} ∧ K.{u} True ∧ K.{v} True", not_bound),
+            "max-committed": ("theorem proof.{a, b} : K.{max a b} True ∧ R.{a} ∧ K.{a} True := "
+                              "by unfold K R; exact ⟨trivial, trivial, trivial⟩",
+                              "K.{max v u} True ∧ R.{u} ∧ K.{v} True", not_bound),
+            "other-constant": ("theorem proof.{a, b} : R.{a} ∧ R.{a} ∧ K.{a} True ∧ K.{b} True := "
+                               "by unfold K R; exact ⟨trivial, trivial, trivial, trivial⟩",
+                               "R2.{v} ∧ R.{u} ∧ K.{v} True ∧ K.{v} True", not_bound),
+            "stuck": ("theorem proof.{a, b} : ∀ (α : Sort (max a b)) (x : α), x = x := fun _ _ => rfl",
+                      "∀ (α : Sort (max u v)) (x : α), x = x", undetermined),
+            "unassigned": ("theorem proof.{a} : (⟨1, (fun (_ : PUnit.{a}) => Nat.one_lt_two) PUnit.unit⟩ : Fin 2) = "
+                           "⟨1, Nat.one_lt_two⟩ := rfl",
+                           "(⟨1, (fun (_ : PUnit.{u}) => Nat.one_lt_two) PUnit.unit⟩ : Fin 2) = ⟨1, Nat.one_lt_two⟩",
+                           undetermined),
+            # A candidate that lowers a limit below Lean's default has the binding checked in that limit, as `lean`
+            # checks it after the candidate: Lean's unifier stops at `maxRecDepth 1`, even for a target in order.
+            "lowered-limit": (f"theorem proof.{{a, b}} : {sorts('a', 'b')} := fun _ _ _ _ => ⟨rfl, rfl⟩\n"
+                              "set_option maxRecDepth 1", sorts("u", "v"), not_bound),
+        }
+        rows = [dict(request(i, cmd, header=header), statement=statement) for i, (cmd, statement, _) in cases.items()]
+        want = {i: (error is None, [] if error is None else [error]) for i, (_, _, error) in cases.items()}
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, want, mode)
+
+    def test_a_candidate_s_instances_and_notation_do_not_change_the_statement(self):
+        # The statement is elaborated in the header's context, before the candidate, so what the candidate declares,
+        # at its top level too, does not change what it states. `theorem _ : statement := @target` appended after the
+        # candidate is elaborated with it: there `lean` accepts a target of `(1 : Nat) + 1 = 3` made after an
+        # instance whose `+` gives 3, and refuses a proof of `∀ n : Nat, n + 0 = n` made before an instance or a
+        # notation that changes `+`. Leaner must refuse the first, whatever the candidate declares (B796). Nor do the
+        # candidate's limits apply to the statement: `lean` stops at `2 + 2 = 4` after a candidate that ends with
+        # `set_option maxHeartbeats 5` or `set_option maxRecDepth 8`, and Leaner, which binds the target within them,
+        # accepts it (B869).
+        weird = "instance (priority := high) weird : Add Nat := ⟨fun _ _ => 3⟩\n"
+        rows = [
+            dict(request("instance-first", weird + "theorem proof : (1 : Nat) + 1 = 3 := rfl"),
+                 statement="(1 : Nat) + 1 = 3"),
+            dict(request("instance-after", "theorem proof : ∀ n : Nat, n + 0 = n := fun _ => rfl\n" + weird),
+                 statement="∀ n : Nat, n + 0 = n"),
+            dict(request("notation-after", "theorem proof : ∀ n : Nat, n + 0 = n := fun _ => rfl\n"
+                                           "local infixl:65 \" + \" => Nat.mul"),
+                 statement="∀ n : Nat, n + 0 = n"),
+            dict(request("heartbeats-after", "theorem proof : 2 + 2 = 4 := rfl\nset_option maxHeartbeats 5"),
+                 statement="2 + 2 = 4"),
+            dict(request("depth-after", "theorem proof : 2 + 2 = 4 := rfl\nset_option maxRecDepth 8"),
+                 statement="2 + 2 = 4"),
+        ]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: (r["ok"], r["errors"]) for r in batch(rows, "--mode", mode)}
+            self.assertEqual(got, {"instance-first": (False, ["target proof does not prove the expected statement"]),
+                                   "instance-after": (True, []), "notation-after": (True, []),
+                                   "heartbeats-after": (True, []), "depth-after": (True, [])}, mode)
+
+    def test_a_target_whose_type_only_coerces_to_the_statement_is_refused(self):
+        # Leaner binds the target to the statement by definitional equality, which a coercion is not, although
+        # `theorem _ : statement := @target` after the candidate, the check `lean` makes, inserts one where a `Coe`
+        # instance takes the target's type to the statement. With `A` irreducible the kernel found `A` and `B` equal
+        # and `lean`'s elaborator did not, through the coercion (B442).
+        coercion = "instance : Coe A B := ⟨fun _ => trivial⟩\n"
+        rows = [
+            request("irreducible", "theorem proof : A := by unfold A; trivial",
+                    header="@[irreducible] def A : Prop := True\ndef B : Prop := True\n" + coercion),
+            request("unequal", "theorem proof : A := rfl",
+                    header="def A : Prop := 1 = 1\ndef B : Prop := True\n" + coercion),
+            request("candidate", coercion + "theorem proof : A := by unfold A; trivial",
+                    header="@[irreducible] def A : Prop := True\ndef B : Prop := True\n"),
+            request("equal", "theorem proof : A := trivial", header="def A : Prop := True\ndef B : Prop := True\n" + coercion),
+        ]
+        rows = [dict(r, statement="B") for r in rows]
+        for mode in ("pool", "inline", "fork"):
+            got = {r["id"]: r for r in batch(rows, "--mode", mode)}
+            self.assertEqual({i: r["ok"] for i, r in got.items()},
+                             {"irreducible": False, "unequal": False, "candidate": False, "equal": True}, (mode, got))
+            self.assertEqual(got["irreducible"]["errors"], ["target proof does not prove the expected statement"],
+                             (mode, got["irreducible"]))
+
     def test_the_export_replay_and_the_kernel_bench_keep_the_checks_verdict(self):
         # A definition 20,000 `Nat.succ`s deep, checked under the `maxRecDepth 100000` the candidate sets, as `lean`
         # checks it, passed the check, but the replay of its export and `--kernel-bench`'s second replay gave the
@@ -817,16 +1491,22 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual([r["ok"] for r in got], [True, True], got)
 
     def test_batch_metadata_and_diagnostics(self):
-        header = '''run_cmd do
-  if (← Lean.Elab.getInfoState).enabled then
-    throwError "batch checking is collecting editor metadata"
-'''
-        good = request("good", "theorem proof : True := by trace_state; trivial", header=header)
+        # A batch leaves the info trees out of a text that names nothing that reads them. A text that names what it
+        # reads them by has them, as in `lean` (B931), so the probe of `good` builds that name: it named it, and was
+        # refused since B931 (B958).
+        probe = ('run_cmd do\n  if (← {}).enabled then\n'
+                 '    throwError "batch checking is collecting editor metadata"\n')
+        built = ('open Lean in\nmacro "info_state%" : term => `($(mkIdent ("Lean.Elab.getInfo" ++ "State").toName))\n'
+                 + probe.format("info_state%"))
+        good = request("good", "theorem proof : True := by trace_state; trivial", header=built)
+        named = request("named", "theorem proof : True := trivial", header=probe.format("Lean.Elab.getInfoState"))
         bad = request("bad", "theorem proof : True := by exact False.elim")
         for mode in ("pool", "inline", "fork"):
-            got = {r["id"]: r for r in batch([good, bad], "--mode", mode)}
+            got = {r["id"]: r for r in batch([good, named, bad], "--mode", mode)}
             self.assertTrue(got["good"]["ok"], got)
             self.assertTrue(got["good"]["warnings"], got)
+            self.assertFalse(got["named"]["ok"], got)
+            self.assertIn("batch checking is collecting editor metadata", "".join(got["named"]["errors"]), got)
             self.assertFalse(got["bad"]["ok"], got)
             self.assertTrue(got["bad"]["errors"], got)
 
@@ -958,6 +1638,347 @@ class SpeedFeatures(unittest.TestCase):
                 got = server.receive()
             left = [path.name for folder in (terms, delta) for path in folder.iterdir() if path.name.startswith("late")]
             self.assertEqual(("delta" in got, len(left)), (True, 3) if got["ok"] else (False, 0), (got, left))
+
+    def test_a_check_stopped_in_the_kernel_is_answered_before_its_caches_are_freed(self):
+        # A check stopped in the kernel was answered only once the kernel had freed the caches its check had filled,
+        # which takes about two thirds as long as filling them: at `deadline_ms` 3000, `decide +kernel` on the length
+        # of a list of 200,000 numbers was answered after 4,973 ms on an M5 Max. The worker now answers, then frees
+        # them (B399). The list here has 400,000 numbers: the kernel checks that of 200,000 in about 2.9 s on an M5
+        # Max, and a check that ends before its deadline is the next test's.
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 400000).length = 400000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement, deadline_ms=3000)
+        got = {r["id"]: r for r in batch([row, request("after")], "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual((got["long"]["ok"], got["long"]["timeout"]), (False, True), got["long"])
+        # The deadline does not count the building of the trusted context (`t_setup`), which a loaded machine slows.
+        self.assertLess(got["long"]["ms"] - got["long"]["t_setup"], 4000, got["long"])
+        self.assertTrue(got["after"]["ok"], got["after"])
+
+    def test_a_check_that_ends_near_its_deadline_is_answered_before_its_caches_are_freed(self):
+        # A kernel check that ended shortly before its deadline freed the caches it had filled where it ended, which
+        # takes about two thirds as long as filling them and has no interruption point: a deadline that came meanwhile
+        # was seen only once they were freed. `decide +kernel` on the length of a list of 200,000 numbers checks its
+        # lemma in the kernel twice, when the tactic adds it and when the worker checks what the proof added, each check
+        # filling its caches for about 30% of the request's time and freeing them for about 20%. The request is timed
+        # without a deadline, then sent with a deadline at 40% of that time, while the first check's caches are freed:
+        # it was answered 1,049 and 1,101 ms after its deadlines of 4,038 and 4,028 ms on an M5 Max. The caches are now
+        # freed a piece at a time while a deadline can come, and what is left once it has is freed after the answer
+        # (B403).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 200000).length = 200000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement)
+        [alone] = batch([row], "--mode", "pool", "--jobs", "1", "--spares", "0")
+        self.assertTrue(alone["ok"], alone)
+        took = alone["ms"] - alone["t_setup"]
+        deadline = round(0.40 * took)
+        [got] = batch([dict(row, deadline_ms=deadline)], "--mode", "pool", "--jobs", "1", "--spares", "0")
+        self.assertLess(got["ms"] - got["t_setup"], deadline + 0.04 * took, (took, got))
+
+    def test_a_check_that_ends_near_its_cancellation_is_answered_before_its_caches_are_freed(self):
+        # As with a deadline (B403), a cancellation that came while the kernel freed the caches of a check that had
+        # ended was seen only once they were freed: they were freed a piece at a time only while a deadline could come.
+        # The request of the test above, streamed without a deadline and cancelled at 40% of its time alone, while the
+        # first check's caches are freed, was answered 1,010 and 1,011 ms after the cancellation on an M5 Max. They are
+        # now freed a piece at a time in every worker that takes cancellations (B403b).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 200000).length = 200000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement)
+        [alone] = batch([row], "--mode", "pool", "--jobs", "1", "--spares", "0")
+        self.assertTrue(alone["ok"], alone)
+        took = (alone["ms"] - alone["t_setup"]) / 1000
+        with Server("--mode", "pool", "--stream", "--jobs", "1", "--spares", "0") as server:
+            # The pool is ready, and the worker began the request when it was sent.
+            server.send(request("warm"))
+            self.assertTrue(server.receive()["ok"])
+            began = time.monotonic()
+            server.send(row)
+            time.sleep(alone["t_setup"] / 1000 + 0.40 * took)
+            canceled = time.monotonic()
+            server.send(dict(op="cancel", id="long"))
+            got = server.receive()
+            answered = time.monotonic() - canceled
+        self.assertEqual((got["id"], got["ok"], got["canceled"]), ("long", False, True), got)
+        self.assertLess(answered, 0.04 * took, (took, canceled - began, answered, got))
+
+    def test_a_check_stopped_in_the_kernel_is_answered_first_in_every_mode(self):
+        # The pool's workers and the tactic server answer a check stopped in the kernel before they free the caches the
+        # kernel filled (B399), but the resident checker, `--mode inline` and `--mode fork` still freed them where the
+        # kernel stopped: at `deadline_ms` 3000, `decide +kernel` on the length of a list of 400,000 numbers was
+        # answered after 6,761 ms by the resident checker on an M5 Max, and with `--timeout-ms 3000 --cancel-grace-ms
+        # 1000` the supervisor replaced the worker it had asked to stop, which loses its prepared statements. Each now
+        # answers first (B404).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        statement = "(slowList 400000).length = 400000"
+        row = dict(id="long", header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                   statement=statement, deadline_ms=3000)
+        for mode in ("inline", "fork"):
+            with self.subTest(mode=mode):
+                got = {r["id"]: r for r in batch([row, request("after")], "--mode", mode)}
+                self.assertEqual((got["long"]["ok"], got["long"]["timeout"]), (False, True), got["long"])
+                # As in the pool's test, the deadline does not count the building of the trusted context.
+                self.assertLess(got["long"]["ms"] - got["long"]["t_setup"], 4000, got["long"])
+                self.assertTrue(got["after"]["ok"], got["after"])
+        # The resident checker, whose supervisor asks the worker to stop a check at 4,000 ms and replaces it 1,500 ms
+        # later. A worker that answered frees the caches before it reads its next request.
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            prepared = answer(dict(id="prep", op="prepare", target="t", statement="True", header=""))
+            self.assertTrue(prepared["ok"], prepared)
+            # Stopped by the worker's own deadline, then by the supervisor's signal at `--timeout-ms`: each is answered
+            # at once, and the worker, which keeps the prepared statement, is not replaced.
+            for stop, req, bound in (("timeout", dict(row, deadline_ms=2500), 3.5),
+                                     ("canceled", {k: v for k, v in row.items() if k != "deadline_ms"}, 4.8)):
+                with self.subTest(resident=stop):
+                    began = time.monotonic()
+                    got = answer(req)
+                    took = time.monotonic() - began
+                    self.assertEqual((got["ok"], got["status"]), (False, stop), got)
+                    self.assertLess(took, bound, got)
+                    kept = answer(dict(id="kept", op="check-prepared", handle=prepared["handle"],
+                                       cmd="theorem t : True := trivial"))
+                    self.assertTrue(kept["ok"], kept)
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
+    def test_a_request_after_a_check_stopped_in_the_kernel_has_its_whole_budget(self):
+        # The resident checker's worker answers a check stopped in the kernel and then frees the caches the kernel
+        # filled (B404), which takes about two thirds as long as filling them did. Its supervisor sent the next request
+        # at once and started that request's `--timeout-ms` then, so the free counted against it: with `--timeout-ms
+        # 4000`, a request that took 1.7 s alone, sent right after a check the supervisor stopped in the kernel at
+        # 4,000 ms, was answered `canceled` 4.0 s after it was sent, 1.4 s into its own check (M5 Max). The worker now
+        # says that it frees them, and the supervisor sends the next request, and starts its clock, once the worker
+        # reports them freed (B410).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            # The first check also builds the header's trusted context; the second times a list of 50,000 numbers.
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            unit = answer(row("unit", 50000))
+            self.assertTrue(unit["ok"], unit)
+            # A list whose check takes about 55% of the budget alone: past it once two thirds of the time a check
+            # stopped at 4,000 ms filled its caches, the free, are added. A machine too loaded for that margin fails
+            # here rather than below.
+            n = round(50000 * 2200 / max(unit["ms"], 1))
+            # Not the unit's text, nor `after`'s: a repeat of a checked text reuses its elaboration and takes about
+            # half the time, so that with `unit` at 2,200 ms `alone` failed the range below (B568).
+            if n in (49999, 50000):
+                n += 2
+            alone = answer(row("alone", n))
+            self.assertEqual(alone["status"], "checked", alone)
+            self.assertTrue(1500 < alone["ms"] < 2800, (n, alone))
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            self.assertNotIn("freeing", stopped)
+            began = time.monotonic()
+            after = answer(row("after", n + 1))
+            took = time.monotonic() - began
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             (round(took, 3), after))
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
+    def test_a_request_after_a_kernel_check_its_own_token_stopped_has_its_whole_budget(self):
+        # The same after a kernel check that a token of the candidate's own stopped. The kernel keeps what it filled
+        # for a check that a cancellation token stops, as for one that the deadline or the supervisor's signal stops,
+        # but the worker reported the free only for those two (B410), so the next request was sent at once and the
+        # free counted against it (B410c). Here, in a multi-threaded worker, the candidate checks a declaration in the
+        # kernel with a token that one of its tasks sets 4 s in, on a list whose check takes far longer, before the
+        # supervisor's `--timeout-ms`; the free then takes about 2.6 s, and the next request's proof, which sleeps
+        # 6.5 s, fits in its 8 s only without it. The candidate has no heartbeat limit: the kernel's work would pass
+        # half of it, and the checker would then elaborate the candidate a second time (B371).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        stopping = ("set_option maxHeartbeats 0 in\ntheorem proof : True := by\n  run_tac do\n"
+                    "    let tk ← IO.CancelToken.new\n"
+                    "    discard <| IO.asTask (prio := .dedicated) do\n      IO.sleep 4000\n      tk.set\n"
+                    "    let type ← Lean.instantiateMVars (← Lean.Elab.Tactic.elabTerm "
+                    "(← `((slowList 400000).length = 400000)) none)\n"
+                    "    let value ← Lean.Meta.mkDecideProof type\n"
+                    "    let decl := Lean.Declaration.thmDecl { name := `aux, levelParams := [], type, value }\n"
+                    "    match (← Lean.getEnv).addDeclCore 0 512 decl (some tk) with\n"
+                    "    | .ok _ => throwError \"checked to the end\"\n"
+                    "    | .error _ => pure ()\n  trivial")
+
+        def sleeping(rid, ms):
+            return dict(id=rid, cmd=f"theorem proof : True := by\n  run_tac IO.sleep {ms}\n  trivial", target="proof",
+                        statement="True")
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--mt-worker", "--timeout-ms", "8000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(sleeping("warm", 10))["ok"])
+            stopped = answer(dict(id="stopping", header=header, cmd=stopping, target="proof", statement="True"))
+            self.assertEqual((stopped["ok"], stopped["status"]), (True, "checked"), stopped)
+            self.assertGreater(stopped["ms"], 3500, stopped)
+            began = time.monotonic()
+            after = answer(sleeping("after", 6500))
+            took = time.monotonic() - began
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             (round(took, 3), stopped["ms"], after))
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
+    def test_a_resident_checker_whose_input_ends_after_a_stopped_check_exits_at_once(self):
+        # After a check stopped in the kernel, the resident checker's supervisor waited for its worker to report the
+        # kernel's caches freed (B410) before it read its next line, so a client that closed its input right after
+        # such an answer waited for the free, about two thirds as long as the check took to fill them, before the
+        # process exited: 1.8 s with `--timeout-ms 2500`, against 0.08 s before B410 (M5 Max). The supervisor now
+        # waits for the free only before it sends the next request (B410b).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write(json.dumps(req) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            began = time.monotonic()
+            resident.stdin.close()
+            resident.wait(timeout=30)
+            took = time.monotonic() - began
+            self.assertEqual(resident.returncode, 0)
+            # The free takes about 2.7 s here.
+            self.assertLess(took, 1.0)
+        finally:
+            if not resident.stdin.closed:
+                resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
+
+    def test_a_request_the_supervisor_refuses_after_a_stopped_check_is_answered_at_once(self):
+        # The supervisor refuses a request that names no valid operation itself, without sending it to the worker, but
+        # after a check stopped in the kernel it first waited for the worker to report the kernel's caches freed, as
+        # for a request it sends (B410): 2.7 s here, and a worker that had not reported it within `--timeout-ms`
+        # plus `--cancel-grace-ms` was replaced, with its prepared statements, for a request it never needed. The
+        # supervisor now refuses such a request at once, and the next request it sends waits for the free (B416).
+        header = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+
+        def row(rid, n):
+            statement = f"(slowList {n}).length = {n}"
+            return dict(id=rid, header=header, cmd=f"theorem proof : {statement} := by decide +kernel", target="proof",
+                        statement=statement)
+
+        resident = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", "--timeout-ms", "4000",
+                                     "--cancel-grace-ms", "1500"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+        def answer(req=None):
+            if req is not None:
+                resident.stdin.write((req if isinstance(req, str) else json.dumps(req)) + "\n")
+                resident.stdin.flush()
+            ready, _, _ = select.select([resident.stdout], [], [], 60)
+            self.assertTrue(ready, "resident response deadline")
+            return json.loads(resident.stdout.readline())
+
+        try:
+            self.assertEqual(answer()["event"], "ready")
+            self.assertTrue(answer(row("warm", 1000))["ok"])
+            stopped = answer(row("long", 400000))
+            self.assertEqual((stopped["ok"], stopped["status"]), (False, "canceled"), stopped)
+            for refused in (dict(id="bogus", op="bogus"), dict(id="typo", cmd="theorem t : True := trivial"), "5"):
+                with self.subTest(refused=refused):
+                    began = time.monotonic()
+                    got = answer(refused)
+                    took = time.monotonic() - began
+                    self.assertEqual((got["ok"], got["status"]), (False, "invalid-request"), got)
+                    self.assertLess(took, 0.5, got)
+            after = answer(row("after", 1000))
+            self.assertEqual((after["ok"], after["status"], after["worker_pid"]), (True, "checked", stopped["worker_pid"]),
+                             after)
+        finally:
+            resident.stdin.close()
+            try:
+                resident.wait(timeout=15)
+            finally:
+                if resident.poll() is None:
+                    resident.kill()
+                    resident.wait()
+                resident.stdout.close()
 
     def test_a_check_ends_at_its_deadline_while_a_task_it_logged_has_not(self):
         # A check reads the messages of the tasks a candidate logs (`logSnapshotTask`), and waited for them past its
@@ -1188,53 +2209,977 @@ class SpeedFeatures(unittest.TestCase):
                              (shared["charges"], alone["charges"]))
 
     def test_a_count_past_half_its_limit_with_recorded_charges_is_decided_doing_the_work(self):
-        # A shared answer is charged what its search cost where it was found, which can be less than doing the work
-        # costs here: a subgoal derived in an earlier search is charged what deriving it cost there, where `lean`
-        # derives it again in a later search, with more of the run's caches grown (see the tests above). Here the
-        # charges keep the count at 83% of the work, so at 85% of the work the pool accepted a proof that
-        # `--no-shared-instances` and `lean` reject; on Mathlib's 10k, 16 rows are charged under 90% of their work, down
-        # to 55%, and the pool accepted 8 of them at 85% (B371). Now a count past half its `maxHeartbeats` while
-        # recorded charges stand is elaborated again without sharing, and that run decides, as for an overflow that only
-        # the charges make (B277).
-        def nest(depth):
-            return "List (" * depth + "UInt8" + ")" * depth
-
+        # A failure that an earlier search found is charged what that search spent on it, which can be less than doing
+        # the work costs here: `lean` searches the subgoal again in a later search, with more of the run's caches grown
+        # (see the tests above). Here each later search of `Goal` meets the failure of the deep chain under `goalDeep`
+        # that the first search found (`CHARGES_LIB`), so the count with sharing stays under the count doing the work,
+        # and at a limit between the two the pool would accept a proof that `--no-shared-instances` and `lean` reject
+        # (B371, where shared subgoal answers, which B402 removed, made the gap). Now a count past half its
+        # `maxHeartbeats` while recorded charges stand is elaborated again without sharing, and that run decides, as
+        # for an overflow that only the charges make (B277).
+        # The last step checks the limit after the last search, which counts from its own start.
         proof = ("theorem proof : True :=\n"
-                 + "".join(f"  have _{k} : Std.Format := repr ([] : {nest(100 + k)})\n" for k in range(3))
+                 + "".join(f"  have _{k} : Goal (nest% {150 + k}) := inferInstance\n" for k in range(6))
+                 + "  have _last : (fun n : Nat => n) 0 = 0 := rfl\n  trivial")
+        with tempfile.TemporaryDirectory(prefix="leaner-charges-") as lib:
+            (Path(lib) / "Charges.lean").write_text(CHARGES_LIB)
+            done = subprocess.run([LEAN, "-o", "Charges.olean", "Charges.lean"], cwd=lib, capture_output=True,
+                                  text=True, env=dict(os.environ, LEAN_PATH=lib), timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+            # Without native steps, whose own charges are estimates and would hide the difference.
+            env = {"LEANER_ROW_HEARTBEATS": "1", "LEAN_PATH": lib, "LEANER_DISABLE_NATIVE_WHNF": "1",
+                   "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+
+            def run(limit, *more):
+                option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+                return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                             "--imports", "Charges", *more, env=env)[0]
+
+            shared, alone = run(None), run(None, "--no-shared-instances")
+            self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
+            # Far below half the default limit: elaborated once.
+            self.assertNotIn("hb_rechecked", shared)
+            self.assertLess(shared["hb"], alone["hb"] * 97 // 100, (shared, alone))
+            # Between the two counts, a quarter of the way up: the charges stay under the limit, the work does not.
+            limit = (shared["hb"] + (alone["hb"] - shared["hb"]) // 4) // 1000
+            self.assertLess(shared["hb"], limit * 1000, (limit, shared))
+            tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
+            self.assertFalse(tight_alone["ok"], tight_alone)
+            self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
+            self.assertFalse(tight["ok"], (limit, tight))
+            self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
+            self.assertIs(tight.get("hb_rechecked"), True, tight)
+            # Under half the limit, the charges decide nothing: elaborated once, accepted.
+            loose = run(alone["hb"] * 3 // 1000)
+            self.assertTrue(loose["ok"], loose)
+            self.assertNotIn("hb_rechecked", loose)
+
+    def test_steps_answered_natively_are_charged_what_they_would_count_and_decide_no_limit(self):
+        # In a checked run, native code finds weak-head normal forms and tells which terms are proofs, and charges about
+        # what Lean's functions would count (`library/weak_head.h`, `library/constant_facts.h`). So a proof made of such
+        # steps counts about as much with them as without, and a count past half its limit is decided by an elaboration
+        # that takes the steps in Lean, as for any recorded charge.
+        proof = ("theorem proof : True :=\n"
+                 + "".join(f"  have _{k} : (List.range 4).map (· + {k}) = [{k}, {k + 1}, {k + 2}, {k + 3}] := rfl\n"
+                           for k in range(30))
                  + "  trivial")
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+
+        def run(limit, env={}):
+            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
+            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                         env={"LEANER_ROW_HEARTBEATS": "1", **env})[0]
+
+        native, lean = run(None), run(None, off)
+        self.assertTrue(native["ok"] and lean["ok"], (native, lean))
+        self.assertNotIn("hb_rechecked", native)
+        self.assertNotEqual(native["hb"], lean["hb"])
+        self.assertLess(abs(native["hb"] - lean["hb"]), lean["hb"] // 4, (native, lean))
+        # Past half the limit, and within it either way.
+        roomy = run(max(native["hb"], lean["hb"]) * 3 // 2000)
+        self.assertTrue(roomy["ok"], roomy)
+        self.assertIs(roomy.get("hb_rechecked"), True, roomy)
+        # Over the limit in Lean.
+        tight = lean["hb"] * 4 // 5000
+        for env in ({}, off):
+            row = run(tight, env)
+            self.assertFalse(row["ok"], (tight, row))
+            self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
+
+    def test_steps_that_copy_much_are_charged_for_it_where_native_code_takes_them(self):
+        # Lean copies the body of a function at each step that applies it, a heartbeat for each node, also where nothing
+        # needs the copy. Native code copies nothing, and charges what Lean would have copied. Both proofs here hold
+        # once the failing alternative is skipped, which `first` and `have` do not where the heartbeats run out: one
+        # passes `maxHeartbeats`, the other `synthInstance.maxHeartbeats`, both at their defaults.
+        def tree(n):
+            return "n" if n == 1 else f"({tree(n // 2)} + {tree(n - n // 2)})"
+
+        table = ("theorem proof : True := by\n  first\n"
+                 "  | have h : ((List.range 30).map fun i => (List.range 30).map fun j =>\n"
+                 "        (Nat.rec (motive := fun _ => Nat) ((i + j) * 0) (fun n ih => (fun _ => ih) "
+                 f"{tree(1024)}) 60 : Nat)) =\n"
+                 "        List.replicate 30 (List.replicate 30 0) := rfl\n"
+                 "    fail\n  | trivial")
+        pairs = range(12)
+        search = (f"class P ({' '.join(f'a{i} b{i}' for i in pairs)} : Nat) : Prop where\n  out : True\n"
+                  "class C (a b : Nat) : Prop where\n  out : True\n"
+                  "instance (a : Nat) : C a a := ⟨trivial⟩\n"
+                  f"instance {{{' '.join(f'a{i} b{i}' for i in pairs)} : Nat}} "
+                  f"{' '.join(f'[C a{i} b{i}]' for i in pairs)} : "
+                  f"P {' '.join(f'a{i} b{i}' for i in pairs)} := ⟨trivial⟩\n"
+                  "theorem proof : True := by\n"
+                  "  have h : (fun f : Nat → Nat => "
+                  f"P {' '.join(f'(f (nat_lit {90 + i})) (nat_lit 0)' for i in pairs)})\n"
+                  "      (fun s => Nat.rec (motive := fun _ => Nat) (nat_lit 0) "
+                  f"(fun n ih => (fun _ => ih) {tree(4096)}) s) := by\n"
+                  f"    show P {' '.join(['_ _'] * len(pairs))}\n    infer_instance\n  trivial")
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+        for env in ({}, off):
+            rows = batch([request("table", table), request("search", search)], "--mode", "pool", "--jobs", "1",
+                         env={"LEANER_ROW_HEARTBEATS": "1", **env})
+            for row, reason in zip(sorted(rows, key=lambda row: row["id"], reverse=True),
+                                   ("maximum number of heartbeats (200000)", "failed to synthesize")):
+                with self.subTest(row=row["id"], env=env):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(any(reason in error for error in row["errors"]), row["errors"])
+
+    def test_what_is_read_off_the_declarations_is_charged_as_if_it_were_inferred(self):
+        # To see that a term is no proof, Lean copies the type of a constant at its universes, and infers that of a
+        # field of a structure. Native code reads both off the declarations, and charges what Lean would have copied.
+        # Here this is asked again and again of a constant at two sets of universes in turn, where Lean keeps the last,
+        # and of a field whose type has a metavariable, which Lean does not keep: each of these steps is next to nothing
+        # but for that. Past the limit, as in `lean`, the proof fails.
+        proof = ("set_option maxHeartbeats {limit} in\ntheorem proof : True := by\n  run_tac do\n"
+                 "    let beta (e : Lean.Expr) : Lean.Expr :=\n"
+                 "      .app (.lam `n (.const ``Nat []) e .default) (.lit (.natVal 0))\n"
+                 "    let compare (a b a' b' : Lean.Expr) : Lean.MetaM Unit := do\n"
+                 "      for _ in [0:8000] do\n"
+                 "        discard <| Lean.Meta.isExprDefEqAux a a'\n"
+                 "        discard <| Lean.Meta.isExprDefEqAux b b'\n{steps}  trivial")
+        constants = ("    let large (u : Lean.Level) : Lean.Expr :=\n"
+                     "      .const `Lean.Meta.Grind.Arith.Cutsat.EqCnstr.brecOn.go [u]\n"
+                     "    compare (large 1) (large 2) (beta (large 1)) (beta (large 2))\n")
+        fields = ("    let u ← Lean.Meta.mkFreshLevelMVar\n"
+                  "    Lean.Meta.withLocalDeclD `α (.sort (.succ u)) fun α =>\n"
+                  "      Lean.Meta.withLocalDeclD `x (.app (.const ``Lean.Grind.Semiring [u]) α) fun x => do\n"
+                  "        let field (i : Nat) := Lean.Expr.proj ``Lean.Grind.Semiring i x\n"
+                  "        compare (field 5) (field 4) (beta (field 5)) (beta (field 4))\n")
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}):
+            rows = batch([request(f"{what} {limit}", proof.format(limit=limit, steps=steps)) for limit in (8000, 16000)
+                          for what, steps in (("constants", constants), ("fields", fields))],
+                         "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], row["id"].endswith("16000"), row)
+                    if not row["ok"]:
+                        self.assertTrue(any("maximum number of heartbeats (8000)" in e for e in row["errors"]), row)
+
+    def test_native_steps_leave_verdicts_as_they_are(self):
+        # What native code reads otherwise than Lean's functions changes which proofs are accepted, in both directions.
+        # First, `Nat.succ ?n` where `?n` has the value `Nat.succ k`, as the number that a recursor matches on: Lean
+        # leaves `?n` in the result, where `rw` then finds one pattern and not the other.
+        major = ("theorem proof (k : Nat) (c : Nat → Prop) (hc : c (Nat.succ k)) (h : ∀ n, c n → Nat.rec "
+                 "(motive := fun _ => Prop) True (fun n _ => ∀ x : Nat, x = n → x = Nat.succ k) (Nat.succ n) → False) "
+                 ": False := by\n  exact h _ hc (fun x hx => by rw [Nat.{}] at hx; exact hx)")
+        # Then normal forms that Lean found, or did not, before an option changed, and finds again after it.
+        kept = ("theorem proof : 2 ^ 3000 % 7 = 1 ∧ 2 ^ 3000 % 7 ≠ 5 := by\n  constructor\n"
+                "  · set_option exponentiation.threshold 3000 in decide\n  · decide")
+        missed = ("theorem proof : Nat.lor (Nat.pow 2 300) 1 = Nat.lor 1 (Nat.pow 4 150) := by\n  first\n"
+                  "    | with_reducible_and_instances exact rfl\n    | set_option exponentiation.threshold 400 in "
+                  "with_reducible_and_instances exact rfl")
+        expected = {"found": (major.format("add_one"), True), "not-found": (major.format("succ_eq_add_one"), False),
+                    "kept": (kept, True), "missed": (missed, False)}
+        statements = {"kept": "2 ^ 3000 % 7 = 1 ∧ 2 ^ 3000 % 7 ≠ 5",
+                      "missed": "Nat.lor (Nat.pow 2 300) 1 = Nat.lor 1 (Nat.pow 4 150)"}
+        any_major = major[len("theorem proof "):major.index(" := by")]
+        goal = "∀ " + any_major[:any_major.rindex(" : False")] + ", False"
+        off = {"LEANER_DISABLE_NATIVE_WHNF": "1", "LEANER_DISABLE_CONSTANT_FACTS": "1"}
+        for env in ({}, off):
+            rows = batch([dict(request(i, cmd), statement=statements.get(i, goal))
+                          for i, (cmd, _) in expected.items()], "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], expected[row["id"]][1], row)
+
+    def test_what_is_known_of_a_constant_s_arguments_goes_by_its_universes(self):
+        # `k` has an instance argument at the universes 2 and 1, where `max 2 1` is 2 and the argument's type reduces to
+        # `Inhabited Nat`, and an argument that is no instance at 1 and 2, where that recursion is stuck. `simp`
+        # rewrites an instance only, so that it proves one of these and not the other, whichever the worker checks
+        # first: what a thread keeps of a constant's arguments from one check to the next must not be taken for other
+        # universes.
+        library = ("@[reducible] def A.{u, v} : Prop := Nonempty (ULift.{max u v} Nat)\n"
+                   "@[reducible] def B.{v} : Prop := Nonempty (ULift.{v} Nat)\n"
+                   "theorem ab.{u, v} : A.{u, v} = B.{v} := propext ⟨fun _ => ⟨⟨0⟩⟩, fun _ => ⟨⟨0⟩⟩⟩\n"
+                   "@[reducible] noncomputable def C.{u, v} : Type :=\n"
+                   "  Eq.rec (motive := fun _ _ => Type) (Inhabited Nat) ab.{u, v}\n"
+                   "theorem C_eq.{u, v} : C.{u, v} = Inhabited Nat := by\n  unfold C\n"
+                   "  generalize ab.{u, v} = h\n  revert h\n  generalize B.{v} = b\n  intro h\n  subst h\n  rfl\n"
+                   "noncomputable def c.{u, v} : C.{u, v} := cast C_eq.{u, v}.symm ⟨0⟩\n"
+                   "set_option checkBinderAnnotations false in\n"
+                   "def k.{u, v} [_i : C.{u, v}] (n : Nat) : Nat := n\n"
+                   "noncomputable def d.{u, v} : C.{u, v} := c.{u, v}\n"
+                   "theorem d_eq.{u, v} : d.{u, v} = c.{u, v} := rfl\n")
+
+        def row(us):
+            statement = f"@k.{{{us}}} d.{{{us}}} 5 = @k.{{{us}}} c.{{{us}}} 5"
+            return dict(request(us, f"theorem proof : {statement} := by simp only [d_eq]"), statement=statement)
+
+        with tempfile.TemporaryDirectory(prefix="leaner-fun-info-universes-") as directory:
+            Path(directory, "Universes.lean").write_text(library)
+            env = {"LEAN_PATH": directory}
+            built = subprocess.run([LEAN, "-o", "Universes.olean", "Universes.lean"], cwd=directory, text=True,
+                                   capture_output=True, timeout=120, env=dict(os.environ, **env))
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for order in (("2, 1", "1, 2"), ("1, 2", "2, 1")):
+                rows = batch([row(us) for us in order], "--mode", "pool", "--jobs", "1", "--spares", "0",
+                             "--imports", "Universes", env=env)
+                for answer in rows:
+                    with self.subTest(order=order, row=answer["id"]):
+                        self.assertIs(answer["ok"], answer["id"] == "2, 1", answer)
+
+    def test_diagnostics_count_what_is_unfolded_to_see_that_a_field_is_no_proof(self):
+        # `val` of `p : S A` is no proof as `A` is a type, for which `MyType` is unfolded. Native code sees that from
+        # the declarations, so that nothing is unfolded, and leaves the question to Lean where unfoldings are counted.
+        library = ("def MyType : Type 1 := Type\naxiom A : MyType\nstructure S (α : Type) where\n  val : α\n"
+                   "axiom p : S A\naxiom q : S A\n")
+        probe = ("import Lean\nimport Fields\nopen Lean Meta\n"
+                 "def unfoldings (scope : Nat) : CoreM Nat :=\n"
+                 "  withOptions (fun o => diagnostics.set (synthInstance.sharedScope.set o scope) true) <| (do\n"
+                 "    discard <| isDefEq (.proj ``S 0 (.const ``p [])) (.proj ``S 0 (.const ``q []))\n"
+                 "    return ((← get).diag.unfoldCounter.find? ``MyType).getD 0 : MetaM Nat).run'\n"
+                 "run_meta do\n"
+                 "  let scope ← registerSharedSynthInstanceScope (← getEnv)\n"
+                 "  let own ← unfoldings 0\n"
+                 "  let shared ← unfoldings scope\n"
+                 "  unregisterSharedSynthInstanceScope scope\n"
+                 "  unless own > 0 && shared == own do throwError \"{own} and {shared}\"\n")
+        with tempfile.TemporaryDirectory(prefix="leaner-diagnostics-") as directory:
+            Path(directory, "Fields.lean").write_text(library)
+            Path(directory, "Probe.lean").write_text(probe)
+            env = dict(os.environ, LEAN_PATH=directory)
+            for args in (["-o", "Fields.olean", "Fields.lean"], ["Probe.lean"]):
+                done = subprocess.run([LEAN, *args], cwd=directory, text=True, capture_output=True, timeout=120,
+                                      env=env)
+                self.assertEqual((done.returncode, done.stdout + done.stderr), (0, ""), args)
+
+    def test_types_that_lean_has_kept_decide_as_in_lean(self):
+        # Lean keeps the type of `f n` once it has found it, and finds it again after a tactic has declared `f` anew
+        # with another type, or has taken back what it had found `f`'s type to be. Then no instance for `Nat × Nat` is
+        # found where the type was `Foo` before, and one for `Foo` is, and `apply` fails or not by a type that is wrong
+        # by now. Native code found the type of `f n` as a part of `fun _ => f n` and did not leave it for later.
+        unfolds = ("theorem proof (Q : (Nat → Foo) → Prop) (h : ∀ g, Q g) (f : Nat → Foo) (n : Nat) :\n"
+                   "    Q (fun _ => f n) ∧ {goal} := by\n  constructor\n  · exact h _\n  · {at_f}\n"
+                   "    generalize f n = p\n    {uses}")
+        goals = "∀ (Q : (Nat → Foo) → Prop) (h : ∀ g, Q g) (f : Nat → Foo) (n : Nat), Q (fun _ => f n) ∧ {goal}"
+        foo = "def Foo := Nat × Nat\n"
+        equal, some = "Nonempty (Decidable (f n = f n))", "∃ a : Foo, a = f n"
+        good = ("axiom Good : (T : Type) → T → Prop\naxiom P : (Nat → Nat × Bool) → Prop\n"
+                "axiom viaBool (f : Nat → Nat × Bool) (n : Nat) (h : P (fun _ => f n)) : Good _ f\n"
+                "axiom anyP (g : Nat → Nat × Bool) (h : False) : P g\naxiom R : Nat × Nat → Prop\n"
+                "axiom viaNat (f : Nat → Nat × Nat) (n : Nat) (h : R (f n)) : Good _ f\n"
+                "axiom anyR (p : Nat × Nat) : R p\n")
+        tries = ("theorem proof (n : Nat) : ∃ T : Type, ∀ x : T, Good T x := by\n  apply Exists.intro\n  intro x\n"
+                 "  first\n    | (apply viaBool x n\n       apply anyP\n       fail)\n"
+                 "    | (apply viaNat x n\n       {then})")
+        # The header, the proof, its statement, and what `lean` says
+        expected = {
+            "no instance": (foo, unfolds.format(goal=equal, at_f="dsimp only [Foo] at f", uses=(
+                "have d := decEq p p\n    exact ⟨d⟩")), goals.format(goal=equal), False),
+            "an instance": (foo + "instance : Add Foo := ⟨fun a _ => a⟩\n", unfolds.format(
+                goal=some, at_f="unfold Foo at f", uses="have q := p + p\n    exact ⟨p, rfl⟩"),
+                goals.format(goal=some), True),
+            "fails": (good, tries.replace("{then}", "apply anyR"), "∀ n : Nat, ∃ T : Type, ∀ x : T, Good T x", False),
+            "is to fail": (good, tries.replace("{then}", "fail_if_success apply anyR\n       exact anyR (x n)"),
+                           "∀ n : Nat, ∃ T : Type, ∀ x : T, Good T x", True)}
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1"}):
+            rows = batch([dict(request(i, cmd, header=header), statement=statement)
+                          for i, (header, cmd, statement, _) in expected.items()],
+                         "--mode", "pool", "--jobs", "1", env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertIs(row["ok"], expected[row["id"]][3], row)
+
+    def test_types_are_charged_as_lean_counts_them(self):
+        # Lean counts a heartbeat for each node of a type that it copies, and copies it again where the term has a
+        # metavariable, as it does not keep the type then. Native code copies nothing. It counts what Lean would copy
+        # up to a limit, past which the question is Lean's, and what Lean has kept, which is gone where the caches are
+        # put back as they were. Past the limit on heartbeats, as in `lean`, these proofs fail.
+        large = ("theorem proof : True := by\n  run_tac do\n"
+                 "    let nat := Lean.mkConst ``Nat\n"
+                 "    let sums := (List.range 50000).foldl (init := Lean.Expr.bvar 0) fun e i =>\n"
+                 "      Lean.mkApp2 (Lean.mkConst ``Nat.add) e (Lean.mkRawNatLit i)\n"
+                 "    let type := Lean.Expr.forallE `n nat (.app (Lean.mkConst ``Fin) sums) .default\n"
+                 "    Lean.Meta.withLocalDeclD `h type fun h => do\n"
+                 "        let m ← Lean.Meta.mkFreshExprMVar nat\n        for _ in [0:3000] do\n"
+                 "          discard <| Lean.Meta.inferType (.app h m)\n          Lean.checkSystem \"loop\"\n  trivial")
+        put_back = ("theorem proof : True := by\n  have k := congrArg (fun x => [x]) (Eq.refl 1)\n  run_tac do\n"
+                    "    let nat := Lean.mkConst ``Nat\n"
+                    "    let inst ← Lean.Meta.synthInstance (.app (.const ``Lean.Grind.Semiring [0]) nat)\n"
+                    "    let m ← Lean.Meta.mkFreshExprMVar nat\n"
+                    "    let e := Lean.mkApp2 (.proj ``Lean.Grind.Semiring 20 inst) m (Lean.mkRawNatLit 1)\n"
+                    "    for _ in [0:400000] do\n"
+                    "      Lean.Meta.withoutModifyingMCtx do discard <| Lean.Meta.inferType e\n"
+                    "      Lean.checkSystem \"loop\"\n  trivial")
+        for env in ({}, {"LEANER_DISABLE_NATIVE_WHNF": "1"}):
+            rows = batch([request("large", large), request("put back", put_back)], "--mode", "pool", "--jobs", "2",
+                         env=env)
+            for row in rows:
+                with self.subTest(row=row["id"], env=env):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(any("maximum number of heartbeats (200000)" in e for e in row["errors"]), row)
+
+    def test_a_candidate_that_goes_on_from_another_s_state_is_decided_as_alone(self):
+        # `unfold Foo at f` gives `f` another type, and Lean's caches keep what was found under the one before. Nothing
+        # that rests on it is shared between checks (B805), as the run notes `f`. A candidate with the same beginning as
+        # an earlier one goes on from that one's state, caches and all, after the step, and did not note `f` again: it
+        # gave later candidates an instance problem as unsolvable that has an answer, and took an answer that its own
+        # run does not find (B825). Each candidate here is decided as alone, and as in `lean`, whatever came before.
+        header = ("@[irreducible] def Foo := Nat × Nat\n"
+                  "theorem warm (g : Nat → Nat × Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n")
+        statement = ("∀ (f : Nat → Foo) (k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True), True")
+        start = ("theorem proof (f : Nat → Foo) (k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True) :"
+                 " True := by\n")
+        keeps = "  first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+        unfolds, asks = "  unfold Foo at f\n", "  refine H f ?_\n  infer_instance"
+        candidates = {
+            "keeps": (start + keeps + unfolds + "  exact True.intro", True),
+            "keeps and asks": (start + keeps + unfolds + asks, False),
+            "unfolds": (start + unfolds + "  exact True.intro", True),
+            "unfolds and asks": (start + unfolds + asks, True),
+            "asks": (start + "  have i : ∀ (g : Nat → Nat × Nat) (k : Nat), Decidable (g k = g k) :=\n"
+                     "    fun g k => inferInstance\n  trivial", True)}
+        for order in (("keeps", "keeps and asks", "asks"), ("asks", "keeps", "keeps and asks"),
+                      ("keeps", "keeps and asks", "unfolds", "unfolds and asks"),
+                      ("unfolds", "unfolds and asks", "keeps", "keeps and asks")):
+            rows = batch([dict(request(i, candidates[i][0], header=header), statement=statement) for i in order],
+                         "--mode", "pool", "--jobs", "1")
+            for row in rows:
+                with self.subTest(order=order, row=row["id"]):
+                    self.assertIs(row["ok"], candidates[row["id"]][1], row)
+
+    def test_candidates_give_the_names_of_variables_to_others_after_their_common_beginning(self):
+        # A candidate that goes on from the state of an earlier one knows what that one had read of the variables that
+        # the state has (B825, B831). The names of the variables that the earlier one made later come again here, for
+        # others, on which none of its answers rests: no candidate is elaborated twice, and each is decided as alone.
+        types = ("Nat", "Int", "Bool")
+        header = "theorem warm (k : Nat) : True := by\n" + "".join(
+            f"  have {t[0]} : ∀ g : Nat → {t}, Decidable (g k = g k) := fun g => inferInstance\n" for t in types)
+        start = "theorem proof (k : Nat) : True := by\n  have a : True := by\n    trivial\n"
+        rows = [dict(request(f"{t} {i}", f"{start}  have b : ∀ x : Nat → {t}, True := by\n    intro x\n"
+                             "    have e : Decidable (x k = x k) := inferInstance\n    trivial\n  trivial",
+                             header=header + "  trivial\n"), statement="Nat → True")
+                for i in range(2) for t in types]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"}):
+            with self.subTest(row=row["id"]):
+                self.assertTrue(row["ok"], row)
+                self.assertNotIn("hb_rechecked", row)
+
+    def test_an_answer_taken_from_another_check_leaves_no_proof_that_lean_refuses(self):
+        # Lean's search for an instance leaves the types that it infers on the way in its caches, by terms alone
+        # (`f k : ModuleIdx`), and Lean goes on reading them when a tactic has given `f` another type
+        # (`unfold … at f`), or when an alternative that gave the type of `x` is undone: each proof below whose own
+        # search came before that fails in `lean`.
+        # A run that took the first answer from the shared scope had no such types, and was accepted (B831). Now it
+        # knows what the answer's variables were declared as, and is elaborated again where it reads something else.
+        # The scope shares what names imported constants alone, and an index is a number behind a definition.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n")
+        asks = "first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        kept = ("(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)",
+                "True")
+        undone = ("(g : Nat → Lean.ModuleIdx) (k : Nat)", "∃ T : Type, ∀ x : T, G T x")
+        changes = "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance"
+        tries = ("  apply Exists.intro\n  intro x\n  first\n    | (apply ofIdx x k\n       " + asks.format("x") +
+                 "       fail)\n    | exact ofNat x k")
+        proofs = {
+            # `g`'s problem is the same as `f`'s: its answer stands for that.
+            "changed in place": (kept, "  " + asks.format("g") + "  " + asks.format("f") + changes, False),
+            "asked by the proof itself": (kept, "  " + asks.format("f") + changes, False),
+            "not asked before": (kept, "  " + asks.format("g") + changes, True),
+            "undone": (undone, "  " + asks.format("g") + tries, False),
+            "undone, asked by the proof itself": (undone, tries, False),
+        }
+
+        def check(name, header):
+            (binders, goal), proof, _ = proofs[name]
+            return dict(request(name, f"theorem proof {binders} : {goal} := by\n{proof}", header=header),
+                        statement=f"∀ {binders}, {goal}")
+
+        for mode in ((), ("--no-shared-instances",)):
+            rows = batch([check(name, header) for name in proofs], "--mode", "pool", "--jobs", "1", *mode)
+            for row in rows:
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][2], row)
+        # Whole files share answers too (S298): those of the file that holds the header alone, and those of one another.
+        files = [dict(id="header", cmd=header)]
+        for name, ((binders, goal), proof, _) in proofs.items():
+            files.append(dict(id=name, cmd=f"{header}theorem proof {binders} : {goal} := by\n{proof}\n"))
+        for row in batch(files, "--mode", "pool", "--files", "--jobs", "1")[1:]:
+            with self.subTest(mode="files", row=row["id"]):
+                self.assertIs(row["ok"], proofs[row["id"]][2], row)
+        # And a candidate that goes on from the state of one that took the answer, and then changes the variable.
+        (binders, goal), _, _ = proofs["changed in place"]
+        start = f"theorem proof {binders} : {goal} := by\n  " + asks.format("g") + "  " + asks.format("f")
+        rows = batch([dict(request(name, start + end, header=header), statement=f"∀ {binders}, {goal}")
+                      for name, end in (("takes it", "  exact True.intro"), ("goes on", changes))],
+                     "--mode", "pool", "--jobs", "1")
+        self.assertEqual([row["ok"] for row in rows], [True, False], rows)
+
+    def test_an_answer_taken_after_the_proof_s_own_search_leaves_no_proof_that_lean_refuses(self):
+        # The test above the other way around. Nothing has asked for an index before, so the proof's own search leaves
+        # `x k : ModuleIdx` in Lean's caches. The alternative is undone, `x` is a function to numbers now, and the proof
+        # took the answer that the header's search found for one, where `lean` reads the type from its caches and finds
+        # none (B836). The run now knows that `x` was declared otherwise, and takes no answer that rests on it.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n")
+        binders, goal = "(k : Nat)", "∃ T : Type, ∀ x : T, G T x"
+        for asked, ok in (("x k ∈ [x k]", False), ("x k ∈ [x k, x 0]", False), ("x k = x k", True)):
+            proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                     "    | (apply ofIdx x k\n"
+                     f"       first | (have e : Decidable ({asked}) := inferInstance; skip) | skip\n"
+                     "       fail)\n    | exact ofNat x k")
+            row = dict(request("proof", proof, header=header), statement=f"∀ {binders}, {goal}")
+            for mode in ((), ("--no-shared-instances",)):
+                with self.subTest(asked=asked, mode=mode):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *mode)
+                    self.assertIs(result["ok"], ok, result)
+
+    def test_whole_files_share_the_answers_to_instance_problems(self):
+        # A worker answers a whole file's instance problems from those of the files before it, whatever they are called,
+        # as it does a candidate's (S298): the first file below takes over ten times as long as each of the others.
+        proof = "theorem proof : True := by\n" + "".join(
+            f"  have _a{d}_{base} : Repr ({'List (' * d + base + ')' * d}) := inferInstance\n" for d in (60, 90)
+            for base in ("Nat", "Int", "Bool", "String", "Char", "UInt8", "UInt16", "UInt32")) + "  trivial\n"
+        # Two files with the same text would be checked once.
+        rows = [dict(id="first", cmd=proof), dict(id="second", cmd=proof + "-- Second.\n"),
+                dict(id="third", cmd=proof, file="Sub/Third.lean")]
+        got = batch(rows, "--mode", "pool", "--files", "--jobs", "1")
+        self.assertTrue(all(row["ok"] for row in got), got)
+        times = [row["ms"] for row in got]
+        self.assertLess(3 * max(times[1:]), times[0], times)
+
+    def test_a_command_of_a_whole_file_near_its_heartbeat_limit_is_elaborated_again_without_sharing(self):
+        # What a whole file takes from others, and what native code does of its work, is charged by estimates (S298): a
+        # command whose count passes half of its limit with such charges is elaborated again doing the work, and that
+        # decides, as for a candidate.
+        nest = "List (" * 100 + "Nat" + ")" * 100
+        proof = f"theorem proof : True := by\n  have _a : Repr ({nest}) := inferInstance\n  trivial\n"
 
         def run(limit, *more):
-            option = f"set_option maxHeartbeats {limit} in\n" if limit is not None else ""
-            return batch([request("proof", option + proof)], "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
-                         env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+            option = f"set_option maxHeartbeats {limit} in\n" if limit else ""
+            return batch([dict(id=str(i), cmd=option + proof) for i in range(2)],
+                         "--mode", "pool", "--files", "--jobs", "1", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
 
-        shared, alone = run(None), run(None, "--no-shared-instances")
-        self.assertTrue(shared["ok"] and alone["ok"], (shared, alone))
-        # Far below half the default limit: elaborated once.
-        self.assertNotIn("hb_rechecked", shared)
-        self.assertLess(shared["hb"], alone["hb"] * 95 // 100, (shared, alone))
-        limit = alone["hb"] * 85 // 100_000
-        tight, tight_alone = run(limit), run(limit, "--no-shared-instances")
-        self.assertFalse(tight_alone["ok"], tight_alone)
-        self.assertTrue(any("maximum number of heartbeats" in e for e in tight_alone["errors"]), tight_alone)
-        self.assertFalse(tight["ok"], (limit, tight))
-        self.assertTrue(any("maximum number of heartbeats" in e for e in tight["errors"]), tight)
-        self.assertIs(tight.get("hb_rechecked"), True, tight)
-        # Under half the limit, the charges decide nothing: elaborated once, accepted.
-        loose = run(alone["hb"] * 3 // 1000)
-        self.assertTrue(loose["ok"], loose)
-        self.assertNotIn("hb_rechecked", loose)
+        alone = run(None, "--no-shared-instances")[0]["hb"]
+        for share, ok in ((400, True), (140, True), (70, False)):
+            for more in ((), ("--no-shared-instances",)):
+                for row in run(alone * share // 100_000, *more):
+                    with self.subTest(share=share, more=more, row=row["id"]):
+                        self.assertIs(row["ok"], ok, row)
+                        self.assertEqual(not more and share < 200, "hb_rechecked" in row, row)
+                        if not ok:
+                            self.assertTrue(any("maximum number of heartbeats" in e for e in row["errors"]), row)
+
+    def test_what_lean_realizes_for_a_declared_constant_counts_as_without_shared_instances(self):
+        # Lean realizes what a later command needs of a constant (the equation lemmas of `simp [h]`, a matcher's
+        # splitter, a functional induction principle) under the options the constant was declared with, and keeps it, a
+        # failure included, for the process. Those were the shared scope's options for the commands of a whole file
+        # (S298) and of a trusted header, so estimates were charged against the declaration's `maxHeartbeats`, and the
+        # command elaborated again doing the work took the failure that was kept: with `h` at a limit of 550, `lean`
+        # accepts the file and the header's candidate, which Leaner refused (B863: the file; B864: the header). A
+        # candidate that declares `h` itself declares it again when elaborated again. At every limit, each verdict is
+        # now the one without shared instances.
+        arms = "".join(f"  | {9000 + i} => {i}\n" for i in range(12))
+        proof = "theorem t : h 5 = 1000 := by simp [h]"
+        files, requests = [], []
+        for limit in range(400, 800, 25):
+            h = f"set_option maxHeartbeats {limit} in\ndef h : Nat → Nat\n" + arms + "  | _ => 1000\n"
+            files.append(dict(id=f"file{limit}", cmd="import Lean\n" + h + proof + "\n"))
+            requests += [dict(id=f"header{limit}", header=h, statement="h 5 = 1000", target="t", cmd=proof),
+                         dict(id=f"candidate{limit}", statement="True", target="t",
+                              cmd=h + "theorem t : True := by\n  have : h 5 = 1000 := by simp [h]\n  trivial")]
+        for rows, flags in ((files, ("--files",)), (requests, ())):
+            shared, plain = ({r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", *flags, *more)}
+                             for more in ((), ("--no-shared-instances",)))
+            self.assertEqual(shared, plain, flags)
+            self.assertEqual(set(plain.values()), {False, True}, plain)
+
+    def test_only_the_command_in_doubt_of_a_whole_file_is_elaborated_again(self):
+        # Each command of a whole file is decided before the next one begins (S298): the commands around the one whose
+        # count passes half of its limit run once. That one's first elaboration leaves nothing behind but what its code
+        # wrote: no declaration, no message and no `example`.
+        nest = "List (" * 100 + "Nat" + ")" * 100
+        with tempfile.TemporaryDirectory(prefix="leaner-file-") as directory:
+            def check(limit, name):
+                log = Path(directory, name)
+                write = f"let h ← IO.FS.Handle.mk {json.dumps(str(log))} .append; h.putStr"
+                text = (f"elab \"log \" s:str : tactic => do {write} s.getString\n"
+                        f"run_cmd do {write} \"first \"\n"
+                        f"set_option maxHeartbeats {limit} in\nexample : True := by\n  log \"doubt \"\n"
+                        f"  have _a : Repr ({nest}) := inferInstance\n  trivial\n"
+                        f"set_option maxHeartbeats {limit} in\ntheorem proof : True := by\n  log \"doubt \"\n"
+                        f"  have _a : Repr ({nest}) := inferInstance\n  trace \"said\"\n  trivial\n"
+                        f"run_cmd do {write} \"last \"\n")
+                row, = batch([dict(id=name, cmd=text)], "--mode", "pool", "--files", "--jobs", "1",
+                             env={"LEANER_ROW_HEARTBEATS": "1"})
+                return row, log.read_text()
+
+            alone = batch([dict(id="alone", cmd=f"theorem proof : True := by\n  have _a : Repr ({nest}) := "
+                                "inferInstance\n  trivial\n")], "--mode", "pool", "--files", "--jobs", "1",
+                          "--no-shared-instances", env={"LEANER_ROW_HEARTBEATS": "1"})[0]["hb"]
+            for share, times in ((1000, 1), (140, 2)):
+                with self.subTest(share=share):
+                    row, log = check(alone * share // 100_000, f"log{share}")
+                    self.assertTrue(row["ok"], row)
+                    self.assertFalse(row["used_sorry"], row)
+                    self.assertEqual(log, "first " + "doubt " * 2 * times + "last ", row)
+                    self.assertEqual(times > 1, "hb_rechecked" in row, row)
+
+    def test_a_proof_on_another_thread_takes_no_answer_that_lean_refuses(self):
+        # With `Elab.async` on, Lean elaborates a theorem's proof in a task, which a multi-threaded worker runs on
+        # another thread. There nothing was known of what the proof reads: the proofs of the two tests above were
+        # accepted, and what one found with stale types was shared, so that the next was refused (B840). Now a thread
+        # shares what rests on variables only in a run that started on it.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem ofNat (f : Nat → Nat) (k : Nat) [Decidable (f k = f k)] : G _ f := True.intro\n"
+                  "set_option Elab.async true\n")
+        binders, goal = "(k : Nat)", "∃ T : Type, ∀ x : T, G T x"
+        proofs = {"read before": ("x k ∈ [x k]", False), "not read": ("x k = x k", True)}
+        rows = [dict(request(name, f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                             "    | (apply ofIdx x k\n"
+                             f"       first | (have e : Decidable ({asked}) := inferInstance; skip) | skip\n"
+                             "       fail)\n    | exact ofNat x k", header=header), statement=f"∀ {binders}, {goal}")
+                for name, (asked, _) in proofs.items()]
+        for mode in (("--mt-workers",), ()):
+            for first in (0, 1):
+                for row in batch([rows[first], rows[1 - first]], "--mode", "pool", "--jobs", "1", *mode):
+                    with self.subTest(mode=mode, first=rows[first]["id"], row=row["id"]):
+                        self.assertIs(row["ok"], proofs[row["id"]][1], row)
+
+    def test_what_a_task_reads_on_another_thread_leaves_no_proof_that_lean_refuses(self):
+        # A tactic can run others in a task, and goes on from the state that the task ends in, with its caches. In a
+        # multi-threaded worker the task has a thread of its own: an answer was taken before it or after it, and the
+        # variable read under another declaration on the other thread, where neither knew of the other. The proofs were
+        # accepted; `lean` refuses them (B826). Now a proof is elaborated again if a task reads a variable elsewhere.
+        header = ("open Lean Elab Tactic in\nelab \"on_thread \" t:tacticSeq : tactic => do\n"
+                  "  let (_, task) ← TacticM.asTask (evalTactic t)\n  let result ← IO.wait task\n  result\n"
+                  "theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  on_thread trivial\n")
+        binders = "(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = "  first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        change, end = "unfold Lean.ModuleIdx at f\n", "infer_instance"
+        proofs = {
+            "no task": (ask.format("g") + ask.format("f") + f"  {change}  refine H f ?_\n  {end}", False),
+            "the change and the end": (ask.format("g") + ask.format("f") +
+                                       f"  on_thread\n    {change}    refine H f ?_\n    {end}", False),
+            "the end": (ask.format("g") + ask.format("f") + f"  {change}  refine H f ?_\n  on_thread {end}", False),
+            "not asked before": (ask.format("g") + f"  on_thread\n    {change}    refine H f ?_\n    {end}", True)}
+        rows = [dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                     statement=f"∀ {binders}, True") for name, (proof, _) in proofs.items()]
+        for mode in ((), ("--mt-workers",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][1], row)
+
+    def test_a_proof_finds_the_module_uses_that_the_commands_before_it_left(self):
+        # Where a command ends, `lean` records the modules that declare its syntax, for `shake`. A module that is
+        # recorded first within a proof changes the environment there, which empties Lean's caches. The checker left out
+        # what a command records at its end: the proof below then recorded the list notation itself, in its second
+        # question, and was accepted. `lean` reads the type that `x m` had before in its caches, and refuses it (B838).
+        base = ("def G (T : Type) (_ : T) : Prop := True\n"
+                "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n")
+        uses = "theorem uses : True := by first | trivial | (have : [1] = [1] := rfl; trivial)\n"
+        ask = "(first | (have e : Decidable ({}) := inferInstance; skip) | skip); "
+        binders = "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)"
+        goal = "∃ T : Type, ∀ x : T, G T x"
+        proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                 f"    | (apply ofIdx x k; {ask.format('x m ∈ [x 0, x m]')}{ask.format('x k ∈ [x k]')}fail)\n"
+                 "    | exact N x inferInstance")
+        rows = [dict(request(name, before + proof, header=header), statement=f"∀ {binders}, {goal}")
+                for name, header, before in (("used in the header", base + uses, ""), ("not used", base, ""),
+                                             ("used by the candidate", base, uses))]
+        for mode in ((), ("--no-shared-instances",), ("--linters",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], row["id"] == "not used", row)
+
+    def test_a_proof_finds_the_module_uses_of_section_variables_out_of_scope(self):
+        # The checker elaborates the binders of a header's `variable` commands after the header, in states that it
+        # throws away, and with them went the modules that the binders use, such as that of the cast of `n`. Where the
+        # variables were no longer in scope, the proof below recorded that module first, which empties Lean's caches,
+        # and was accepted. `lean` reads the type that `x m` had before, and refuses it (B841).
+        base = ("def G (T : Type) (_ : T) : Prop := True\n"
+                "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                "theorem uses : True := by first | trivial | (have : [1] = [1] := rfl; trivial)\n")
+        variable = "variable (c : ∀ n : Nat, (n : Int) = n)\n"
+        binders, goal = "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)", "∃ T : Type, ∀ x : T, G T x"
+        proof = (f"theorem proof {binders} : {goal} := by\n  apply Exists.intro\n  intro x\n  first\n"
+                 "    | (apply ofIdx x k\n"
+                 "       first | (have e : Decidable (x m ∈ [x 0, x m]) := inferInstance; skip) | skip\n"
+                 "       first | (have c : ∀ n : Nat, (n : Int) = n := fun _ => rfl; skip) | skip\n"
+                 "       fail)\n    | exact N x inferInstance")
+        sections = {"no section": "", "one variable": f"section\n{variable}end\n",
+                    "two variables": f"section\n{variable}variable (d : Nat)\nend\n",
+                    "beside one in scope": f"variable (q : Nat)\nsection\n{variable}end\n"}
+        rows = [dict(request(name, proof, header=base + text), statement=f"∀ {binders}, {goal}")
+                for name, text in sections.items()]
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], row["id"] == "no section", row)
+
+    def test_a_proof_that_is_elaborated_again_leaves_nothing_that_refuses_the_next(self):
+        # The first proof takes an answer about `i`, whose type it then changes, so that it is elaborated again (B831).
+        # Until its end the first elaboration went on to share what it found, and no longer knew which variables had
+        # changed: it found no instance for `f k`, which Lean's caches still held as a `Foo`, and the next proof, which
+        # asks the same about a variable that never changes, took that failure and was refused (B839). The header uses
+        # every tactic first: the first use of one's module empties the caches.
+        ask = "first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; clear e) | skip\n"
+        wants = "(k : Nat) (H : ∀ g : Nat → Nat × Nat, Decidable (g k = g k) → True)"
+        header = ("@[irreducible] def Foo := Nat × Nat\n"
+                  "theorem warm (g : Nat → Nat × Nat) (i : Nat → Lean.ModuleIdx) (k : Nat) : True := by\n  " +
+                  ask.format("g") + "  " + ask.format("i") + "  unfold Lean.ModuleIdx at i\n  trivial\n")
+        proofs = {"elaborated again": (f"(i : Nat → Lean.ModuleIdx) (f : Nat → Foo) {wants}",
+                                       "  " + ask.format("f") + "  unfold Foo at f\n"
+                                       "  " + ask.format("i") + "  unfold Lean.ModuleIdx at i\n"
+                                       "  " + ask.format("i") + "  first | (refine H f ?_; infer_instance) | trivial"),
+                  "next": (f"(f : Nat → Nat × Nat) {wants}", "  refine H f ?_\n  infer_instance")}
+        rows = batch([dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                           statement=f"∀ {binders}, True") for name, (binders, proof) in proofs.items()],
+                     "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"})
+        self.assertEqual([row["ok"] for row in rows], [True, True], rows)
+        self.assertEqual([row.get("hb_rechecked", False) for row in rows], [True, False], rows)
+
+    def test_a_block_left_to_a_helper_leaves_no_proof_that_lean_refuses(self):
+        # A helper's proof of a block leaves the types that it infers in the helper's caches, where `lean` has them in
+        # the one process that it has: `infer_instance` fails in `lean`, which reads the old type of `f k` (B832).
+        header = "open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 200\n"
+        binders = "(f : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in (1, 2))
+        asks = ("  have b3 : True := by\n    first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+                "    wait; trivial\n")
+        for name, block, ok in (("asked in the block", asks, False), ("not asked", "", True)):
+            text = (f"theorem proof {binders} : True := by\n{waits}{block}  have b4 : True := by wait; trivial\n"
+                    "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance")
+            row = dict(request(name, text, header=header), statement=f"∀ {binders}, True")
+            for helpers in ((), ("--block-helpers", "1"), ("--block-helpers", "3")):
+                with self.subTest(name=name, helpers=helpers):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *helpers)
+                    self.assertIs(result["ok"], ok, result)
+
+    def test_what_a_helper_s_block_records_is_known_where_the_proof_goes_on(self):
+        # A block's first use of a notation records the notation's module, which empties Lean's caches. Where a helper
+        # proved the block, the process that went on with the proof did not know of either: it emptied its caches later
+        # than `lean`, or not at all, and accepted proofs that `lean` refuses, as it reads the type that `x m` had
+        # before, and refused others, as it read the old type of `f k` itself (B842).
+        header = ("open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+                  "def G (T : Type) (_ : T) : Prop := True\n"
+                  "theorem ofIdx (f : Nat → Lean.ModuleIdx) (_ : Nat) (h : False) : G _ f := h.elim\n"
+                  "theorem uses (f g : Nat → Lean.ModuleIdx) (k : Nat) : True := by\n"
+                  "  first | trivial | (have : [1] = [1] := rfl; wait; trivial)\n")
+        cast, array = "have c : ∀ n : Nat, (n : Int) = n := fun _ => rfl", "have c : #[1] = #[1] := rfl"
+        blocks = lambda *uses: "".join(f"  have b{i} : True := by\n    {use}\n    wait\n    trivial\n"
+                                       for i, use in enumerate(("skip", "skip", *uses)))
+        goal, binders = "∃ T : Type, ∀ x : T, G T x", "(k m : Nat) (N : ∀ x : Nat → Nat, Decidable (x 0 = x m) → G _ x)"
+        new_type = ("  apply Exists.intro\n  intro x\n  first\n    | (apply ofIdx x k\n"
+                    "       first | (have e : Decidable (x m ∈ [x 0, x m]) := inferInstance; skip) | skip\n"
+                    f"       first | ({cast}; skip) | skip\n       first | ({array}; skip) | skip\n       fail)\n"
+                    "    | exact N x inferInstance")
+        of_f = "(f : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = ("  first | (have e : Decidable (f k ∈ [f k]) := inferInstance; skip) | skip\n"
+               "  unfold Lean.ModuleIdx at f\n")
+        first = f"theorem first : True := by\n{blocks(cast, array, 'skip')}  trivial\n"
+        proofs = {
+            "no block uses them": (True, binders, goal, "", blocks("skip", "skip", "skip") + new_type),
+            "blocks use them": (False, binders, goal, "", blocks(cast, array, "skip") + new_type),
+            "blocks of the theorem before": (False, binders, goal, first, new_type),
+            "no block empties the caches": (False, of_f, "True", "",
+                                            ask + blocks("skip", "skip", "skip") + "  refine H f ?_\n  infer_instance"),
+            "the third block does": (True, of_f, "True", "",
+                                     ask + blocks(cast, "skip", "skip") + "  refine H f ?_\n  infer_instance"),
+            "the fourth block does": (True, of_f, "True", "",
+                                      ask + blocks("skip", cast, "skip") + "  refine H f ?_\n  infer_instance")}
+        rows = [dict(request(name, f"{before}theorem proof {of} : {claim} := by\n{proof}", header=header),
+                     statement=f"∀ {of}, {claim}") for name, (_, of, claim, before, proof) in proofs.items()]
+        # Each in a pool of its own: an answer that a proof takes from the one before has it elaborated again (B832).
+        for mode in ((), ("--block-helpers", "3"), ("--block-helpers", "3", "--no-shared-instances")):
+            for row in rows:
+                with self.subTest(mode=mode, row=row["id"]):
+                    result, = batch([row], "--mode", "pool", "--jobs", "1", *mode)
+                    self.assertIs(result["ok"], proofs[row["id"]][0], result)
+
+    def test_a_candidate_that_goes_on_after_a_block_left_to_a_helper_is_decided_as_by_lean(self):
+        # The first theorem's six blocks have helpers forked, which then prove blocks of the second theorem too, though
+        # it has fewer than the number that calls for helpers. So it leaves snapshots, and the next candidate goes on
+        # from the last of them: Lean's caches, in `lean`, hold the types that the blocks inferred, and the state does
+        # not. Nothing told the candidate, which was accepted where `lean` refuses it (B843, B832).
+        header = ("open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+                  "theorem warm (g : Nat → Nat) (h : Nat → Lean.ModuleIdx) (k : Nat)\n"
+                  "    (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; clear e; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  have b : True := by wait; trivial\n"
+                  "  unfold Lean.ModuleIdx at h\n  first\n  | (refine H h ?_; infer_instance)\n"
+                  "  | (refine H g ?_; infer_instance)\n  | trivial\n")
+        binders = "(f1 f2 f3 f4 : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in range(6))
+        start = (f"theorem first : True := by\n{waits}  trivial\ntheorem proof {binders} : True := by\n" +
+                 "".join(f"  have b{i} : True := by\n"
+                         f"    first | (have e : Decidable (f{i} k ∈ [f{i} k]) := inferInstance; skip) | skip\n"
+                         "    wait\n    trivial\n" for i in range(1, 5)))
+        ends = {"leaves it": "  trivial", "goes on": "  first\n" + "".join(
+            f"  | (unfold Lean.ModuleIdx at f{i}; refine H f{i} ?_; infer_instance)\n" for i in range(1, 5))}
+        rows = [dict(request(name, start + end, header=header), statement=f"∀ {binders}, True")
+                for name, end in ends.items()]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="1", LEANER_BLOCK_MEAN_MS="0", LEANER_BLOCK_MIN="5")
+        for helpers in ((), ("--block-helpers", "1"), ("--block-helpers", "2")):
+            with self.subTest(helpers=helpers):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", *helpers, env=eager)
+                self.assertEqual([row["ok"] for row in got], [True, False], got)
+
+    def test_an_error_in_a_block_left_to_a_helper_is_not_lost(self):
+        # The first theorem's six blocks have helpers forked, which then prove blocks of the second theorem too, though
+        # it has fewer than the number that calls for helpers. With snapshots on, as they are for such a theorem, a
+        # helper's error came after the state that it belongs to had been kept: `a = b` was accepted, with `sorryAx`
+        # among its axioms, by a candidate that went on from that state, and a block with a lemma that does not exist
+        # was accepted without any mark (B846).
+        header = "open Lean Elab Tactic in\nelab \"wait\" : tactic => IO.sleep 100\n"
+        waits = "".join(f"  have b{i} : True := by wait; trivial\n" for i in range(6))
+
+        def proof(goal, at, step, end):
+            blocks = [("True", "trivial")] * 3
+            blocks[at] = (goal, step)
+            return (f"theorem first : True := by\n{waits}  trivial\ntheorem proof (a b : Nat) : {goal} := by\n" +
+                    "".join(f"  have b{i} : {type} := by\n    wait\n    {tactic}\n"
+                            for i, (type, tactic) in enumerate(blocks)) + f"  {end}\n")
+
+        rows = [dict(request(f"{goal} {at} {end}", proof(goal, at, step, end), header=header),
+                     statement=f"∀ a b : Nat, {goal}")
+                for goal, step in (("a = b", "omega"), ("a + 0 = a", "simp [no_such_lemma]"))
+                for at in (1, 2) for end in (f"exact b{at}", f"exact (b{at})")]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="1", LEANER_BLOCK_MEAN_MS="0", LEANER_BLOCK_MIN="5")
+        for helpers in ("1", "3"):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", "--block-helpers", helpers, env=eager):
+                with self.subTest(helpers=helpers, row=row["id"]):
+                    self.assertFalse(row["ok"], row)
+                    self.assertTrue(row["errors"], row)
+
+    def test_a_memo_answers_only_while_lean_s_caches_hold_what_its_own_work_would_leave(self):
+        # A checked run does not search again for an instance that was stuck or missing, and does not rewrite the same
+        # term again, while all that this depended on is as it was. In `lean` the work leaves the types that it infers
+        # in the caches once more, if they were emptied since, as by the first use of a tactic's module (`omega`): then
+        # it finds the type of `f k` there after `f` has another one (B835). Or it reads there a type that another
+        # alternative left, when `f`'s was open and had another value, and fails (B847). All these were accepted.
+        header = ("def P {α : Type} (_ : α) : Prop := True\ntheorem P_true {α : Type} (x : α) : P x = True := rfl\n"
+                  "def Q (α : Type) (_ : α) : Prop := True\n"
+                  "theorem Q_true (α : Type) (x : α) : Q α x = True := rfl\n"
+                  "inductive W (β : Type) (b : β) : Type | mk\n"
+                  "class C (t : Type) (α : Type) : Type where\n  dummy : Unit\n"
+                  "instance (priority := high) {β : Type} {b : β} {γ : Type} : C (W β b) (List γ) := ⟨()⟩\n"
+                  "instance {t : Type} : C t Nat := ⟨()⟩\n"
+                  "structure K (α : Type) : Type where\n  dummy : Unit\n"
+                  "def use1 {T α : Type} (_ : T) (_ : True) [C T α] : K α := ⟨()⟩\n"
+                  "theorem use2 {α : Type} (_ : K α) (_ : α) : True := trivial\n"
+                  "theorem warm (g : Nat → Nat) (h : Nat → Lean.ModuleIdx) (k : Nat) (w : W Nat (g k))\n"
+                  "    (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True) : True := by\n"
+                  "  have u := use2 (use1 w (by trivial)) (by exact (0 : Nat))\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n"
+                  "  have f : (n : Nat) → _ := fun n => h n\n  have h1 : P k := by simp only [P_true]\n"
+                  "  have h2 : Q Nat k := by simp only [Q_true]\n  unfold Lean.ModuleIdx at h\n  first\n"
+                  "  | (unfold Lean.ModuleIdx at f; have d : Decidable (f k = f k) := inferInstance; clear d; fail)\n"
+                  "  | (refine H h ?_; infer_instance)\n  | (refine H g ?_; infer_instance)\n  | trivial\n")
+        kept = ("(f : Nat → Lean.ModuleIdx) (k : Nat) (w : W Lean.ModuleIdx (f k)) "
+                "(H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)")
+        stuck = ("  have u := use2 (use1 w (by {0}trivial)) (by exact (0 : Nat))\n"
+                 "  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance\n")
+        opened = "(h : Nat → Lean.ModuleIdx) (k : Nat)"
+        rewrites = ("  have f : (n : Nat) → _ := fun n => h n\n  have h1 : {0} (f k) := by simp only [{1}]\n  first\n"
+                    "  | (unfold Lean.ModuleIdx at f; have d : Decidable (f k = f k) := inferInstance; clear d; fail)\n"
+                    "  | skip\n  have h2 : {0} (f k) := by simp only [{1}]\n  trivial\n")
+        proofs = {
+            "stuck, then emptied": (kept, stuck.format("(have t : k ≤ k + 1 := by omega); "), False),
+            "P": (opened, rewrites.format("P", "P_true"), False),
+            "Q": (opened, rewrites.format("Q _", "Q_true"), False),
+            "P once": (opened, rewrites.format("P", "P_true").replace("  have h2 : P (f k) := by simp only [P_true]\n",
+                                                                     ""), True)}
+        rows = [dict(request(name, f"theorem proof {binders} : True := by\n{proof}", header=header),
+                     statement=f"∀ {binders}, True") for name, (binders, proof, _) in proofs.items()]
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], proofs[row["id"]][2], row)
+
+    def test_a_type_that_only_the_checker_has_inferred_decides_nothing(self):
+        # The long comparison of `hA` comes again in `hB`, and then its end the other way around, which Lean finds in
+        # its cache of comparisons. A run that took the long one from the shared scope compared the ends itself, and so
+        # left the type of `f k` in its cache of types, where Lean has none. When `f` is declared anew, `apply H` read
+        # it there and failed, where `lean` infers the type that `f k` has now (B848). Now a run knows which variables
+        # each thing rests on that it keeps, and is elaborated again where it finds one whose variable is declared
+        # otherwise by then, also where no tactic of Lean's has done that (B853).
+        own = ("open Lean Meta Elab Tactic in\n"
+               "elab \"declare_anew \" x:ident \" : \" t:term : tactic => withMainContext do\n"
+               "  let (f, g) := (← getFVarId x, ← getMainGoal)\n"
+               "  let (type, decl) := (← elabTerm t none, ← g.getDecl)\n"
+               "  let lctx := decl.lctx.modifyLocalDecl f (·.setType type)\n"
+               "  let new ← mkFreshExprMVarAt lctx decl.localInstances decl.type .syntheticOpaque (← g.getTag)\n"
+               "  g.assign new\n  replaceMainGoal [new.mvarId!]\n")
+        changes = {"unfolded": "unfold id Lean.ModuleIdx at f", "declared anew": "declare_anew f : Nat → Nat"}
+        ks = "[" + ", ".join(["k"] * 12) + "]"
+        left, right = f"List.length ({ks} ++ {ks})", f"List.length ({ks} ++ {ks}).reverse"
+        old, new = "@some Nat (@id Nat (f k))", "@some Nat (f k)"
+        binders = ("(f : Nat → @id Type Lean.ModuleIdx) (k : Nat) (P : Nat → Prop) (H : ∀ n, P n) (hg : P (f k)) "
+                   "(RA : Nat × Option Nat → Prop) (RB : Nat × Option Nat → Option Nat → Prop) "
+                   f"(hA : RA ({left}, {old})) (HA : RA ({right}, {new}) → True) "
+                   f"(hB : RB ({left}, {old}) ({new})) (HB : RB ({right}, {new}) ({old}) → True)")
+        steps = {"A": "  have u1 : True := by\n    refine HA ?_\n    apply hA\n",
+                 "B": "  have u2 : True := by\n    refine HB ?_\n    apply hB\n"}
+        ends = {"applies": "  with_reducible apply H\n",
+                "does not apply": "  fail_if_success with_reducible apply H\n  exact hg\n"}
+        rows = [dict(request(f"{asks}, {how}, {end}", f"theorem proof {binders} : P (f k) := by\n"
+                             "  have t : k ≤ k + 1 := by omega\n" + "".join(steps[s] for s in asks) +
+                             f"  {change}\n" + ends[end], header=own), statement=f"∀ {binders}, P (f k)")
+                for how, change in changes.items() for asks in ("AB", "B") for end in ends]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1"):
+            with self.subTest(row=row["id"]):
+                self.assertIs(row["ok"], row["id"].endswith(", applies"), row)
+
+    def test_a_type_that_an_undone_alternative_gave_a_variable_decides_nothing(self):
+        # `x : ?T`, and one alternative takes `x` for a function into one type, fails, and the next one for a function
+        # into another type. Nothing changes the declaration of `x`: it says what `?T` is assigned to, and within a
+        # nested `by` block Lean has a copy of it that names the type itself. A run that took the long comparison from
+        # the shared scope, as in the test above, kept the type of `x k` in the first alternative, where Lean has none,
+        # and read it in the second one (B855, B856). Now a run knows what each thing rests on that it keeps: one that
+        # finds it where a variable is declared otherwise is elaborated again.
+        ks = "[" + ", ".join(["k"] * 12) + "]"
+        left, right = f"List.length ({ks} ++ {ks})", f"List.length ({ks} ++ {ks}).reverse"
+        old, new = "@some Nat (@id Nat (f k))", "@some Nat (f k)"
+        types = {"Nat": "Nat", "id": "@id Type Nat", "idx": "@id Type Lean.ModuleIdx"}
+        header = "def Holds (T : Type) (_ : T) : Prop := True\n" + "".join(
+            f"theorem {name}{end} (f : Nat → {type_}) (k : Nat) (_ : ∀ (P : Nat → Prop) (_ : ∀ n, P n) (_ : P (f k)) "
+            f"(RA : Nat × Option Nat → Prop) (RB : Nat × Option Nat → Option Nat → Prop) (_ : RA ({left}, {old})) "
+            f"(_ : RA ({right}, {new}) → True) (_ : RB ({left}, {old}) ({new})) "
+            f"(_ : RB ({right}, {new}) ({old}) → True), {goal}) : Holds _ f := True.intro\n"
+            for name, type_ in types.items() for end, goal in (("First", "False"), ("Then", "P (f k)")))
+        ends = {"applies": "with_reducible apply H)\n",
+                "does not apply": "fail_if_success with_reducible apply H\n       exact hg)\n"}
+        blocks = {"a block": "by refine {} ?_; apply {}", "a term": "(by refine {} ?_; apply {})"}
+        rows = [dict(request(f"{first}, {then}, {block}, {end}",
+                             "theorem proof (k : Nat) : ∃ T : Type, ∀ x : T, Holds T x := by\n"
+                             "  apply Exists.intro\n  intro x\n  first\n"
+                             f"    | (apply {first}First x k\n       intro P H hg RA RB hA HA hB HB\n"
+                             f"       have u1 : True := {blocks[block].format('HA', 'hA')}\n"
+                             f"       have u2 : True := {blocks[block].format('HB', 'hB')}\n       fail)\n"
+                             f"    | (apply {then}Then x k\n       intro P H hg RA RB hA HA hB HB\n       {ends[end]}",
+                             header=header), statement="∀ k : Nat, ∃ T : Type, ∀ x : T, Holds T x")
+                for first, then in (("id", "idx"), ("idx", "id"), ("idx", "Nat")) for block in blocks for end in ends]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1"):
+            with self.subTest(row=row["id"]):
+                _, then, _, end = row["id"].split(", ")
+                self.assertIs(row["ok"], (end == "applies") == (then != "idx"), row)
+
+    def test_what_is_taken_leaves_the_caches_of_comparisons_as_lean_s_own_work_does(self):
+        # Lean keeps comparisons in two caches: it empties one wherever a part of a unification begins, and both where a
+        # new unification does. `f1` makes it compare `?i.1` with `Nat` while `?i` is open, and keep that they differ;
+        # then `β` gets its value, and it asks again. It has forgotten the first answer if its work in between unified
+        # something, and `apply h` succeeds; a problem without an instance, or one that is stuck before it can try one,
+        # leaves it there. Where the run had the answer already, or took it from another check, the caches stayed as
+        # they were, and the verdict hung on what had been checked before (B849, B850).
+        header = ("class Bundle (β : Type) where\n  carrier : Type\ninstance : Bundle Unit := ⟨Nat⟩\n"
+                  "def f1 (_ : Type) : Nat := 0\ndef foo2 (_ _ : Nat) : Nat := 0\n"
+                  "@[reducible] def mred (n : Nat) : Prop := match n with | 0 => True | _ + 1 => False\n")
+        listed = "[" + ", ".join(["k"] * 24) + "].length"
+        asks = "first | (have e : {0} := inferInstance; clear e) | skip"
+        stuck = "(n : Nat) (e : Decidable (mred n))", "(@ite Nat (mred n) e 1 2)"
+        # What `h` takes beside the bundle, the work, what it is compared with, a step that does the same before, and
+        # whether `lean` compares `?i.1` with `Nat` anew.
+        works = {
+            "no instance": ("(e : EmptyCollection Nat)", "(@EmptyCollection.emptyCollection Nat e)", "5",
+                            asks.format("EmptyCollection Nat"), False),
+            "an instance that fails": ("(e : Decidable (p ∧ q))", "(@ite Nat (p ∧ q) e 1 2)", "5",
+                                       asks.format("Decidable (p ∧ q)"), True),
+            "an instance": ("[e : Inhabited Nat]", "(@default Nat e)", "0", asks.format("Inhabited Nat"), True),
+            "a stuck problem": (*stuck, "5", "have u : S (foo2 1 5) := (by apply hS; all_goals exact any _)", False),
+            "a comparison": ("", f"({listed})", "24", "have w : Q 24 := by apply hQ", True)}
+        rows, expected = [], {}
+        for work, (more, left, right, before, anew) in works.items():
+            goal = f"R (foo2 (f1 Nat) {right}) Unit Nat"
+            binders = ("(p q : Prop) (k : Nat) (any : ∀ α : Type, α) (Q S : Nat → Prop) "
+                       f"(hQ : Q ({listed})) (hS : ∀ {stuck[0]}, S (foo2 1 {stuck[1]})) "
+                       f"(R : Nat → Type → Type → Prop) (hr : {goal}) (h : ∀ {{β : Type}} [i : Bundle β] {more}, "
+                       f"R (foo2 (f1 (@Bundle.carrier β i)) {left}) β (@Bundle.carrier β i))")
+            for known in (True, False):
+                for applies in (True, False):
+                    name = f"{work}{', known' if known else ''}{', applies' if applies else ', refused'}"
+                    proof = (f"theorem proof {binders} : {goal} := by\n" + (f"  {before}\n" if known else "") +
+                             ("  apply h\n  all_goals exact any _\n" if applies else
+                              "  fail_if_success apply h\n  exact hr\n"))
+                    rows.append(dict(request(name, proof, header=header), statement=f"∀ {binders}, {goal}"))
+                    expected[name] = applies == anew
+        for mode in ((), ("--no-shared-instances",)):
+            for row in batch(rows, "--mode", "pool", "--jobs", "1", *mode):
+                with self.subTest(mode=mode, row=row["id"]):
+                    self.assertIs(row["ok"], expected[row["id"]], row)
+
+    def test_a_proof_whose_code_frees_a_region_is_decided_as_by_lean(self):
+        # `withImportModules` frees the regions of what it has imported. Before that, the thread lets go of all that may
+        # hold objects of them, and with it went what the run knew of its variables: a proof that takes an answer, frees
+        # a region and then changes a variable was accepted, and so were those that went on from its states, without
+        # such a step themselves (B851). Now a run that loses what it knew is elaborated again.
+        header = ("theorem warm (g : Nat → Nat) (k : Nat) : True := by\n"
+                  "  first | (have e : Decidable (g k ∈ [g k]) := inferInstance; skip) | skip\n"
+                  "  have d : Decidable (g k = g k) := inferInstance\n  trivial\n"
+                  "open Lean Elab Tactic in\nunsafe def reimportImpl (onTask : Bool) : TacticM Unit := do\n"
+                  "  let free := withImportModules #[{module := `Init.Prelude}] {} fun _ => pure ()\n"
+                  "  if onTask then IO.ofExcept (← IO.wait (← IO.asTask free)) else free\n"
+                  "open Lean Elab Tactic in\n"
+                  "@[implemented_by reimportImpl] opaque reimport (onTask : Bool) : TacticM Unit\n"
+                  "elab \"reimport\" : tactic => reimport false\nelab \"reimport_task\" : tactic => reimport true\n"
+                  "theorem uses : True := by reimport; reimport_task; trivial\n")
+        binders = "(f g : Nat → Lean.ModuleIdx) (k : Nat) (H : ∀ g : Nat → Nat, Decidable (g k = g k) → True)"
+        ask = "  first | (have e : Decidable ({0} k ∈ [{0} k]) := inferInstance; skip) | skip\n"
+        steps = ("", "  reimport\n", "  reimport_task\n", "  skip\n", "  have : True := trivial\n")
+        rows = [dict(request(f"{i}", f"theorem proof {binders} : True := by\n" + ask.format("g") + ask.format("f") +
+                             f"{step}  unfold Lean.ModuleIdx at f\n  refine H f ?_\n  infer_instance\n", header=header),
+                     statement=f"∀ {binders}, True") for i, step in enumerate(steps)]
+        for order in (rows, rows[1:] + rows[:1]):
+            for mode in ((), ("--mt-workers",)):
+                for row in batch(order, "--mode", "pool", "--jobs", "1", *mode):
+                    with self.subTest(first=order[0]["id"], mode=mode, step=steps[int(row["id"])]):
+                        self.assertFalse(row["ok"], row)
+
+    def test_a_candidate_knows_what_was_read_before_the_state_that_it_goes_on_from(self):
+        # A candidate that goes on from a state of another one knows the variables that this one had read, as their
+        # types are in the caches that it goes on with. It knew also those that were read later, so that each candidate
+        # after one that reads `f` was elaborated twice for its `unfold … at f` (B852).
+        header = ("theorem warm (f : Nat → @id Type Nat) (k : Nat) : True := by\n  unfold id at f\n"
+                  "  have v : f k = f k := rfl\n  trivial\n")
+        binders = "(f : Nat → @id Type Nat) (k : Nat)"
+        start = f"theorem proof {binders} : True := by\n  have h0 : k = k := rfl\n  have h1 : k + 0 = k := rfl\n"
+        ends = ["  have e : f k = f k := rfl\n  trivial\n"] + [
+            f"  unfold id at f\n  have e : f k = f k := rfl\n  have g : {i} = {i} := rfl\n  trivial\n"
+            for i in range(3)]
+        rows = [dict(request(str(i), start + end, header=header), statement=f"∀ {binders}, True")
+                for i, end in enumerate(ends)]
+        for row in batch(rows, "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"}):
+            with self.subTest(end=ends[int(row["id"])]):
+                self.assertTrue(row["ok"], row)
+                self.assertNotIn("hb_rechecked", row)
+
+    def test_what_is_realized_for_a_constant_leaves_the_proof_that_asks_as_it_is(self):
+        # `rw [twice]` is the first to ask for the equations of `twice`. Lean proves them then, in a run of its own,
+        # whose variables are named from the first number on, as those of the proof are. They were taken for variables
+        # of the proof that are declared otherwise, and the proof was elaborated again for nothing (B854).
+        binders, goal = "(n : Nat) (h : n + 0 = n)", "twice (n + 1) = twice n + 2"
+        proof = dict(request("proof", f"theorem proof {binders} : {goal} := by\n  have e : n + 0 = n := h\n"
+                             "  rw [twice]\n", header="def twice : Nat → Nat\n  | 0 => 0\n  | n + 1 => twice n + 2\n"),
+                     statement=f"∀ {binders}, {goal}")
+        row, = batch([proof], "--mode", "pool", "--jobs", "1", env={"LEANER_ROW_HEARTBEATS": "1"})
+        self.assertTrue(row["ok"], row)
+        self.assertNotIn("hb_rechecked", row)
 
     def test_a_typeclass_limit_set_past_half_with_recorded_charges_is_decided_doing_the_work(self):
-        # As the test above, for a typeclass search's own limit set away from its default: the later searches take
-        # their subgoals' answers from the shared scope, charged what deriving them cost in the first search, so each
-        # stays within a `synthInstance.maxHeartbeats` that the same search, doing the work, overflows. On an M5 Max
-        # the pool accepted this proof from `synthInstance.maxHeartbeats 150`, `--no-shared-instances` and Leaner's
-        # `lean` from 210, and stock `lean` from 310 (not at 308), so from 150 to 209 the pool accepted what Leaner's
-        # own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
+        # As the test above, for a typeclass search's own limit set away from its default: the later searches took
+        # their subgoals' answers from the shared scope (until B402), charged what deriving them cost in the first
+        # search, so each stayed within a `synthInstance.maxHeartbeats` that the same search, doing the work, overflows.
+        # On an M5 Max the pool accepted this proof from `synthInstance.maxHeartbeats 150`, `--no-shared-instances` and
+        # Leaner's `lean` from 210, and stock `lean` from 310 (not at 308), so from 150 to 209 the pool accepted what
+        # Leaner's own elaboration rejects (B374). Now a search past half such a limit while recorded charges stand is
         # elaborated again without sharing, and that run decides; from 210 Leaner accepts, as its `lean` does, because
         # it allocates less than Lean (docs/building.md, Heartbeats). At the default limit, which no row of Mathlib's
-        # 10k changes, it is not watched (docs/performance.md).
+        # 10k changes, only the estimates of native code are watched (docs/performance.md).
         def nest(depth):
             return "List (" * depth + "UInt8" + ")" * depth
 
@@ -1359,7 +3304,7 @@ class SpeedFeatures(unittest.TestCase):
                "theorem proof : True := trivial")
         rows = [request(name, cmd, header=limit + hdr + "namespace Foo\n")
                 for name, limit in (("again", "set_option maxHeartbeats 260 in\n"), ("first", ""))]
-        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=ADDED_OPTIONS)}
         for name in ("again", "first"):
             with self.subTest(name):
                 self.assertTrue(got[name]["ok"], got[name])
@@ -1483,6 +3428,591 @@ class SpeedFeatures(unittest.TestCase):
             self.skipTest("left was not elaborated again on this version (v4.33.0: its search for W overflows)")
         self.assertFalse(got["once"]["ok"], got["once"])
         self.assertIn("the first run fails", " ".join(got["once"]["errors"]), got["once"])
+
+    def test_a_worker_over_its_memory_budget_ends_and_a_spare_takes_its_place(self):
+        # A worker keeps the trusted contexts and recent candidates of up to 4,096 statements, about 3.5 GB, and twelve
+        # workers given a batch of 84,506 proofs took a 64 GB Mac down (B804). A worker that has grown by more than its
+        # memory budget now ends once it has answered, single-threaded or not, and a spare takes its place without using
+        # up `--spares`: with a budget of 1 MB, after every answer here, where each request builds a list of a million
+        # elements; with none (0), never.
+        rows = [request(f"r{i}", f"#eval (List.replicate 1000000 {i}).length\n\ntheorem proof : True := by trivial")
+                for i in range(4)]
+
+        def run(*args):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--jobs", "1",
+                                       "--spares", "1", "--scratch", scratch, *args],
+                                      input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                      timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+            self.assertEqual(got, {r["id"]: True for r in rows}, done.stdout + done.stderr[-3000:])
+            self.assertNotIn("retiring", done.stdout)
+            return re.findall(r" ended: it has grown by (\d+) MB, over its memory budget of (\d+) MB; spare ",
+                              done.stderr)
+
+        for extra in ((), ("--mt-workers",)):
+            with self.subTest(workers=" ".join(extra) or "single-threaded"):
+                ended = run("--worker-memory-mb", "1", *extra)
+                self.assertGreaterEqual(len(ended), len(rows) - 1, ended)
+                self.assertTrue(all(int(mb) > 1 and budget == "1" for mb, budget in ended), ended)
+                self.assertEqual(run("--worker-memory-mb", "0", *extra), [])
+
+    def test_a_pool_that_replaces_its_workers_many_times_keeps_its_file_descriptors(self):
+        # The pool kept the two pipes of every worker that ended, and its pid: a pool that replaces its workers for
+        # hours, as the memory budget makes it (B804), ran out of file descriptors and could fork no more spares, so
+        # workers that should end went on, and one that died had no spare to take its place; and a kept pid was killed
+        # when the output went away, by then perhaps another process's (B887). Here every request leaves a task
+        # running, so its worker ends once it has answered (B154), FD_ROWS times under a limit of FD_LIMIT file
+        # descriptors: before the fix, a spare could not fork a replacement after 24 of them, and the requests after
+        # ran in a worker that no longer ended. And the pool kept one descriptor of each worker that ended, on
+        # /dev/null, since `detachHandle` kept a reference to its handle; and each spare, forked by the one before
+        # it, kept that one's two pipes, and those it had kept: after 26 the next could not open its fifos, and the
+        # pool waited for it for ever (B890).
+        rows = [dict(id=f"t{i}", statement="True", target="a", cmd=(
+            f"#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) (IO.sleep {2000 + i})\n  pure ()\n\n"
+            "theorem a : True := trivial\n")) for i in range(FD_ROWS)]
+
+        def limit():
+            import resource
+            resource.setrlimit(resource.RLIMIT_NOFILE, (FD_LIMIT, FD_LIMIT))
+
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--mt-workers",
+                                   "--jobs", "1", "--spares", "1", "--scratch", scratch],
+                                  input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                  timeout=240, preexec_fn=limit, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:] + done.stdout[-2000:])
+        got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(got, {r["id"]: True for r in rows}, done.stderr[-3000:])
+        self.assertNotIn("could not fork", done.stderr)
+        self.assertGreaterEqual(done.stderr.count(" ended: its request left a task running; spare "), len(rows) - 2,
+                                done.stderr[-3000:])
+
+    def test_a_task_that_a_request_leaves_running_ends_with_its_worker(self):
+        # The same for a pool's multi-threaded workers as for whole files (leaner_command.py's
+        # test_a_task_that_a_file_leaves_running_ends_with_its_worker): what a task that a request left running did
+        # once the next request had begun, here register an internal exception id two seconds on, that request found
+        # (B520). The worker now ends once it has answered, and a spare takes its place without counting against
+        # `--spares` (B154).
+        def left(rid, name):
+            return dict(id=rid, statement="True", target="a", cmd=(
+                "open Lean\n\n#eval show IO Unit from do\n  let _ ← IO.asTask (prio := .dedicated) do\n"
+                f"    IO.sleep 2000\n    discard <| Lean.registerInternalExceptionId `{name}\n  pure ()\n\n"
+                "theorem a : True := trivial\n"))
+        late = dict(id="late", statement="True", target="b", cmd=(
+            "theorem b : True := by\n  sleep 3000\n  trivial\n\n"
+            "#eval show IO Unit from do\n  discard <| Lean.registerInternalExceptionId `b154a\n"
+            "  discard <| Lean.registerInternalExceptionId `b154b\n"))
+        rows = [left("a1", "b154a"), left("a2", "b154b"), late]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--mode", "pool", "--mt-workers",
+                                   "--jobs", "1", "--spares", "1", "--scratch", scratch],
+                                  input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                  timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        got = {r["id"]: r["ok"] for r in map(json.loads, done.stdout.splitlines())}
+        self.assertEqual(got, {"a1": True, "a2": True, "late": True}, done.stdout + done.stderr[-3000:])
+        self.assertEqual(done.stderr.count(" ended: its request left a task running; spare "), 2, done.stderr)
+
+    def test_a_lane_whose_worker_dies_while_another_takes_the_last_spare_waits_for_its_replacement(self):
+        # A lane took a spare, logged it, then claimed the fork of the spare that replaces it. A lane whose worker died in
+        # between found no free spare and no fork under way, gave up although the budget had room, and answered the
+        # requests its worker held `worker died and no spare was available` (B533). Here lane 0's worker blocks writing to
+        # the pool's standard error, which the test reads only after 10 s, until its alarm (`--timeout 6`) ends it, with
+        # three requests sent to it behind (`--window 4`, while at least 8 are queued). Lane 1's worker ends at about 2 s
+        # after a request that leaves a task running (B154), and its lane takes the only spare; it then blocked on writing
+        # that to the full standard error before it claimed the replacement. The batch's plan deals the heaviest request,
+        # `loud`, to lane 0, the next, `left`, to lane 1, and the others in turn.
+        pad = "-- " + "z" * 4000 + "\n"
+        def row(rid, n, cmd, extra=0):
+            return dict(id=rid, statement=f"({n} : Nat) = {n}", target=f"t{n}",
+                        cmd=pad + "-- " + "w" * extra + "\n" + cmd + f"\ntheorem t{n} : ({n} : Nat) = {n} := rfl\n")
+        loud = row("loud", 0, "#eval show IO Unit from do\n  let h ← IO.FS.Handle.mk \"/dev/fd/2\" .append\n"
+                   "  for _ in [0:64] do h.putStr (\"\".pushn 'x' 65536)\n", extra=3000)
+        left = row("left", 1, "#eval show IO Unit from do\n  IO.sleep 2000\n"
+                   "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 20000)\n  pure ()\n", extra=1500)
+        goods = [row(f"g{i}", i + 2, "") for i in range(24)]
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                     "--jobs", "2", "--spares", "1", "--timeout", "6", "--window", "4",
+                                     "--scratch", scratch],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            def drain():
+                time.sleep(10)
+                err.append(proc.stderr.read())
+            reader = threading.Thread(target=drain)
+            reader.start()
+            proc.stdin.write("".join(json.dumps(r) + "\n" for r in [loud, left] + goods))
+            proc.stdin.close()
+            out = proc.stdout.read()
+            proc.wait(timeout=60)
+            reader.join(timeout=60)
+        log = "".join(err)
+        got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in got.items() if k != "loud"},
+                         {"left": True, **{f"g{i}": True for i in range(24)}}, out + log[-3000:])
+        self.assertIn("worker died", " ".join(got["loud"]["errors"]), got["loud"])
+        self.assertIn(" ended: its request left a task running; spare ", log[-20000:])
+
+    def test_a_check_that_ends_in_time_keeps_its_verdict_when_it_leaves_a_task(self):
+        # A worker waits up to 100 ms for the tasks a request left before it says whether it ends (B154). It waited
+        # with the request's alarm (`--timeout`) still armed, so a check that ended within its time and left a task was
+        # killed in the wait, and answered `worker died (crash, timeout, or memory limit)` (B537). Here the request arms
+        # a one-second alarm of its own, ends its check about 60 ms before it fires, and leaves a task.
+        row = dict(id="edge", statement="True", target="t", cmd=(
+            "#eval show IO Unit from do\n  Lean.Turbo.Engine.setLimits 0 1\n  IO.sleep 940\n"
+            "  let _ ← IO.asTask (prio := .dedicated) (IO.sleep 3000)\n  pure ()\n\n"
+            "theorem t : True := trivial\n"))
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean.Turbo.Engine.Ffi", "--mode", "pool",
+                                   "--mt-workers", "--jobs", "1", "--spares", "1", "--timeout", "30",
+                                   "--scratch", scratch],
+                                  input=json.dumps(row) + "\n", text=True, capture_output=True, timeout=60,
+                                  env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        got = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("edge", True)], done.stdout + done.stderr[-3000:])
+        self.assertIn(" ended: its request left a task running; spare ", done.stderr)
+
+    def test_a_check_on_several_threads_has_all_of_its_timeout(self):
+        # `--timeout` limits a check's wall-clock time (docs/checking.md). The worker armed RLIMIT_CPU with it, which
+        # counts the CPU seconds of every thread: a whole file (`--files`, whose worker runs its tasks on threads of
+        # their own) whose code ran on several threads at once used them up in a fraction of that time, and its worker
+        # was ended, the request answered `worker died (crash, timeout, or memory limit)` (B542). Here the file spins
+        # four threads for 6 s of wall time under `--timeout 8`: 12 CPU seconds where only two cores are free, past
+        # the 8 to 10 that the limit gave a fresh worker (its time used, rounded up, and `--timeout`).
+        if (os.cpu_count() or 1) < 2:
+            self.skipTest("needs two cores")
+        spin = ("def spin (ms : Nat) : IO Unit := do\n  let t0 ← IO.monoMsNow\n  repeat\n"
+                "    if (← IO.monoMsNow) - t0 ≥ ms then break\n\n"
+                "#eval show IO Unit from do\n"
+                "  let ts ← (List.range 4).mapM fun _ => IO.asTask (spin 6000) (prio := .dedicated)\n"
+                "  for t in ts do\n    match ← IO.wait t with\n    | .ok _ => pure ()\n    | .error e => throw e\n\n"
+                "theorem t : True := trivial\n")
+        got = batch([dict(id="spin", cmd=spin)], "--mode", "pool", "--files", "--jobs", "1", "--timeout", "8")
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("spin", True)], got)
+
+    def test_a_timeout_past_32_bits_is_not_a_short_one(self):
+        # `--timeout` was armed as its seconds modulo 2^32 (`UInt32.ofNat`), so `--timeout 4294967297` armed an alarm
+        # of one second and a check of two was answered `worker died (crash, timeout, or memory limit)` (B550). The
+        # seconds are capped now, as the tactic server's probes cap theirs.
+        row = request("sleep", "#eval IO.sleep 2000\n\ntheorem proof : True := by trivial")
+        got = batch([row], "--mode", "pool", "--jobs", "1", "--timeout", str(2 ** 32 + 1))
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("sleep", True)], got)
+
+    def test_a_memory_limit_past_64_bits_is_not_a_small_one(self):
+        # `--mem-mb` was made bytes modulo 2^64: `--mem-mb 17592186044417` (2^44 + 1) set an address-space limit of one
+        # mebibyte, of which every worker died on Linux (B563). The proof reads its worker's limit with a shell's
+        # `ulimit -v`. macOS refuses such a limit (`setrlimit` fails), so that none is set there either way;
+        # tests/elab/engineLimitBytes.lean checks the conversion itself.
+        if os.uname().sysname != "Linux":
+            self.skipTest("an address-space limit is set on Linux only")
+        cmd = ("#eval show IO Unit from do\n"
+               "  let out ← IO.Process.output { cmd := \"/bin/sh\", args := #[\"-c\", \"ulimit -v\"] }\n"
+               "  unless out.stdout == \"unlimited\\n\" do\n"
+               "    throw <| IO.userError s!\"an address-space limit of {out.stdout} KiB\"\n\n"
+               "theorem proof : True := trivial\n")
+        got = batch([request(cmd=cmd)], "--mode", "pool", "--jobs", "1", "--mem-mb", str(2 ** 44 + 1))
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("proof", True)], got)
+
+    def stray_xcpu(self, burn_ms=0, cpu_limit=None):
+        """A streaming pool with one worker and no spare, `--timeout 30`, sent two requests; between them, while the
+        worker waits for the second, it gets SIGXCPU. The first request's code runs `burn_ms` ms on the CPU, and the
+        pool runs under a CPU limit of `cpu_limit` seconds (soft and hard) when it is given. Returns the answers, as
+        (id, ok) pairs, the pool's exit status and the end of its standard error."""
+        with tempfile.TemporaryDirectory(prefix="leaner-xcpu-") as directory:
+            pidfile = Path(directory) / "pid"
+            burn = ("  let t0 ← IO.monoMsNow\n"
+                    f"  while (← IO.monoMsNow) - t0 < {burn_ms} do pure ()\n") if burn_ms else ""
+            rows = [dict(id="who", statement="True", target="t0", cmd=(
+                        "#eval show IO Unit from do\n"
+                        f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n{burn}\n"
+                        "theorem t0 : True := trivial\n")),
+                    dict(id="after", statement="True", target="t1", cmd="theorem t1 : True := trivial\n")]
+
+            def limit():
+                if cpu_limit is not None:
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream", "--jobs",
+                                  "1", "--spares", "0", "--timeout", "30"], text=True, bufsize=1,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 preexec_fn=limit if cpu_limit is not None else None)
+            answers = []
+            try:
+                for row in rows:
+                    try:
+                        p.stdin.write(json.dumps(row) + "\n")
+                        p.stdin.flush()
+                    except BrokenPipeError:
+                        answers.append((row["id"], "the pool had ended"))
+                        break
+                    ready, _, _ = select.select([p.stdout], [], [], 60)
+                    self.assertTrue(ready, "the pool's answer deadline")
+                    line = p.stdout.readline()
+                    if not line:
+                        answers.append((row["id"], "the pool had ended"))
+                        break
+                    answer = json.loads(line)
+                    answers.append((answer["id"], answer["ok"]))
+                    if row["id"] == "who":
+                        os.kill(int(pidfile.read_text()), signal.SIGXCPU)
+                        time.sleep(0.5)
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+                err = p.stderr.read()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+                p.stderr.close()
+            return answers, p.returncode, err[-2000:]
+
+    def test_a_cpu_limit_signal_that_no_armed_check_explains_does_not_end_the_worker(self):
+        # The worker's SIGXCPU handler ended the process whenever no check's alarm was armed. Since B542 raises the
+        # CPU limit while a check's code runs on several threads, such signals come often, and one raised as the check
+        # disarmed its limits on one thread while its code still ran on another ended a worker whose check had
+        # finished, before it answered; one that came while the worker waited for its next request ended it too
+        # (B548). Here the worker gets SIGXCPU between two requests: with no spare, the second is checked only if
+        # the worker is still there.
+        answers, status, err = self.stray_xcpu()
+        self.assertEqual(answers, [("who", True), ("after", True)], err)
+        self.assertEqual(status, 0, err)
+
+    def test_a_cpu_limit_past_2_to_the_64_microseconds_does_not_end_the_worker(self):
+        # The SIGXCPU handler compared the CPU time used with the soft limit in microseconds, a product that wrapped
+        # for a finite limit past 2^64 microseconds: under a limit of 18446744073710 s, soft and hard, it was taken for
+        # 448384 microseconds, and a signal that no armed check explained ended a worker that had used more (B564).
+        # Here the worker uses a second of CPU, then gets SIGXCPU while it waits for its next request, as in B548's.
+        answers, status, err = self.stray_xcpu(burn_ms=1000, cpu_limit=18446744073710)
+        self.assertEqual(answers, [("who", True), ("after", True)], err)
+        self.assertEqual(status, 0, err)
+
+    def test_two_pools_given_one_scratch_directory_keep_to_their_own_workers(self):
+        # A pool used the directory `--scratch` names as its own and made its FIFOs `w<i>.req` and `w<i>.res` there,
+        # replacing what was there, so two pools given the same one replaced each other's: each could be answered by
+        # the other's workers, under the other's options (a `--strict` pool accepted requests that `--strict`
+        # refuses), hang, or fail to start (`File exists`) (B545). Each now makes a directory of its own inside it.
+        # Three times, two pools started together: the plain one accepts its 24 requests, the `--strict` one refuses
+        # its 24 (`#eval`), and both exit 0.
+        text = "".join(json.dumps(dict(id=str(i), cmd=f"#eval {i}\n\ntheorem t : True := trivial\n",
+                                       statement="True", target="t")) + "\n" for i in range(24))
+        for _ in range(3):
+            with tempfile.TemporaryDirectory(prefix="leaner-shared-") as scratch:
+                got = {}
+
+                def run(name, *flags):
+                    p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "2",
+                                          "--scratch", scratch, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True)
+                    try:
+                        out, err = p.communicate(text, timeout=60)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        out, err = p.communicate()
+                    got[name] = (p.returncode, [json.loads(l)["ok"] for l in out.splitlines() if l.startswith("{")],
+                                 err[-2000:])
+
+                pools = [threading.Thread(target=run, args=("plain",)),
+                         threading.Thread(target=run, args=("strict", "--strict"))]
+                for t in pools:
+                    t.start()
+                for t in pools:
+                    t.join()
+                self.assertEqual(got["plain"][:2], (0, [True] * 24), got["plain"][2])
+                self.assertEqual(got["strict"][:2], (0, [False] * 24), got["strict"][2])
+                self.assertEqual(os.listdir(scratch), [])
+
+    def test_a_request_is_not_blamed_for_a_spare_that_died_before_it_was_needed(self):
+        # A lane drove the spare it took without knowing whether it was alive. One that died while it waited, killed
+        # from outside (by Linux's OOM killer, say), failed the first request sent to it, which was answered `worker
+        # died (crash, timeout, or memory limit)` as if it had killed it (B538). Here `who` writes its worker's pid and
+        # sleeps while the test kills the pool's other process, the idle spare; `boom` then ends the worker. With one
+        # spare, and with two, of which the second is forked by the first when it takes over, no spare is left alive:
+        # the good requests are not checked, and none is blamed.
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch, \
+                tempfile.TemporaryDirectory(prefix="leaner-pid-") as directory:
+            for spares in ("1", "2"):
+                pidfile = Path(directory) / f"who-{spares}"
+                rows = [dict(id="who", statement="True", target="t0", cmd=(
+                            "#eval show IO Unit from do\n"
+                            f"  IO.FS.writeFile \"{pidfile}\" (toString (← IO.Process.getPID))\n"
+                            "  IO.sleep 3000\n\ntheorem t0 : True := trivial\n")),
+                        dict(id="boom", statement="True", target="t1",
+                             cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t1 : True := trivial\n")]
+                rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                              cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+                proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                         "--jobs", "1", "--spares", spares, "--window", "1", "--no-affinity",
+                                         "--scratch", scratch],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                proc.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+                proc.stdin.close()
+                killed = 0
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    text = pidfile.read_text().strip() if pidfile.exists() else ""
+                    if text:
+                        table = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+                        children = {}
+                        for line in table.splitlines():
+                            pid, ppid = map(int, line.split())
+                            children.setdefault(ppid, []).append(pid)
+                        todo = list(children.get(proc.pid, []))
+                        while todo:
+                            pid = todo.pop()
+                            todo += children.get(pid, [])
+                            if pid != int(text):
+                                os.kill(pid, signal.SIGKILL)
+                                killed += 1
+                        break
+                    time.sleep(0.05)
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(killed, 1, (spares, err))
+                got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+                self.assertTrue(got["who"]["ok"], (spares, got, err))
+                self.assertIn("worker died", " ".join(got["boom"]["errors"]), (spares, got))
+                for i in (1, 2, 3):
+                    r = got[f"g{i}"]
+                    self.assertNotIn("crash, timeout, or memory limit", " ".join(r["errors"]), (spares, r, err))
+                    self.assertEqual((r["ok"], r.get("checked")), (False, False), (spares, r, err))
+                self.assertIn("[leaner] spare 1 had ended before it was needed", err, spares)
+
+    def test_a_lane_passes_over_a_spare_that_died_before_it_was_needed(self):
+        # With two spares waiting, a lane that takes one that died (B538) takes the other: no request is blamed, and
+        # every request is checked. `hold` and `boom` start, one on each worker, and wait for the test, which kills spare
+        # 2, the first a lane takes (the process that holds the pool's fifo w2.req), and lets them go: `boom` ends its
+        # worker, and its lane takes spare 2 while `hold` keeps the other lane a second longer, so the good requests are
+        # still queued. The batch's plan deals the two heaviest, `hold` and `boom`, one to each lane.
+        def holds(pid, name):
+            fds = Path(f"/proc/{pid}/fd")
+            if fds.is_dir():
+                names = []
+                for fd in fds.iterdir():
+                    try:
+                        names.append(os.readlink(fd))
+                    except OSError:
+                        pass
+                return any(n.endswith(name) for n in names)
+            return name in subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True).stdout
+        if not Path("/proc/self/fd").is_dir() and shutil.which("lsof") is None:
+            self.skipTest("neither /proc nor lsof shows which process holds a fifo")
+        pad = "-- " + "z" * 4000 + "\n"
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch, \
+                tempfile.TemporaryDirectory(prefix="leaner-go-") as directory:
+            go = Path(directory) / "go"
+            def waiting(rid, then):
+                started = Path(directory) / rid
+                return dict(id=rid, statement="True", target="t", cmd=pad + (
+                    "#eval show IO Unit from do\n"
+                    f"  IO.FS.writeFile \"{started}\" \"\"\n"
+                    f"  while !(← System.FilePath.pathExists \"{go}\") do IO.sleep 20\n"
+                    f"  {then}\n\ntheorem t : True := trivial\n"))
+            rows = [waiting("hold", "IO.sleep 1000"), waiting("boom", "IO.Process.exit 1")]
+            rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                          cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in range(1, 9)]
+            proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                     "--jobs", "2", "--spares", "2", "--window", "1", "--no-affinity",
+                                     "--scratch", scratch],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            proc.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+            proc.stdin.close()
+            killed = []
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if (Path(directory) / "hold").exists() and (Path(directory) / "boom").exists():
+                    table = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+                    children = {}
+                    for line in table.splitlines():
+                        pid, ppid = map(int, line.split())
+                        children.setdefault(ppid, []).append(pid)
+                    todo = list(children.get(proc.pid, []))
+                    while todo:
+                        pid = todo.pop()
+                        todo += children.get(pid, [])
+                        if holds(pid, "/w2.req"):
+                            os.kill(pid, signal.SIGKILL)
+                            killed.append(pid)
+                    break
+                time.sleep(0.02)
+            go.write_text("")
+            out, err = proc.communicate(timeout=60)
+        self.assertEqual(len(killed), 1, err)
+        got = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        self.assertEqual({k: v["ok"] for k, v in got.items() if k != "boom"},
+                         {"hold": True, **{f"g{i}": True for i in range(1, 9)}}, out + err)
+        self.assertIn("worker died", " ".join(got["boom"]["errors"]), got["boom"])
+        self.assertIn("[leaner] spare 2 had ended before it was needed; another takes its place", err)
+        self.assertIn("; spare 3 takes over", err)
+
+    def faulty_pool(self, directory, faults, rows, *args, jobs=1):
+        """Runs a pool of `jobs` workers over `rows` with a library loaded into it (`FAULTS_C`) that makes the processes
+        it forks fail as the environment variables `faults` say: the pool's output, its log, and what the library did,
+        a line each. Skips where the library cannot be built or loaded, or did nothing; fails if the pool is still
+        running after a minute."""
+        system = os.uname().sysname
+        compiler = shutil.which("cc") or shutil.which("clang")
+        if compiler is None or system not in ("Darwin", "Linux"):
+            self.skipTest("no C compiler for the library that makes a worker fail")
+        source, library = Path(directory) / "faults.c", Path(directory) / "faults.so"
+        if not library.exists():
+            source.write_text(FAULTS_C)
+            flags = ["-dynamiclib"] if system == "Darwin" else ["-shared", "-fPIC"]
+            built = subprocess.run([compiler, *flags, "-o", str(library), str(source)] + (["-ldl"] if system == "Linux" else []),
+                                   capture_output=True, text=True)
+            if built.returncode != 0:
+                self.skipTest("the library that makes a worker fail does not build: " + built.stderr[-500:])
+        mark = Path(directory) / "mark"
+        mark.unlink(missing_ok=True)
+        env = dict(os.environ, LEAN_NUM_THREADS="2", DIE_MARK=str(mark), **faults)
+        env["DYLD_INSERT_LIBRARIES" if system == "Darwin" else "LD_PRELOAD"] = str(library)
+        with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+            proc = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--mt-workers",
+                                     "--jobs", str(jobs), "--window", "1", "--no-affinity", "--scratch", scratch, *args],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=env)
+            try:
+                out, err = proc.communicate("".join(json.dumps(r) + "\n" for r in rows), timeout=60)
+            except subprocess.TimeoutExpired:
+                for pid in reversed(descendants(proc.pid)):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                proc.kill()
+                out, err = proc.communicate()
+                self.fail(f"the pool was still running a minute after a worker failed ({faults}): {err[-1500:]}")
+        if not mark.exists():
+            self.skipTest("the library was not loaded into the pool: no worker failed")
+        return {r["id"]: r for r in map(json.loads, out.splitlines())}, err, mark.read_text().split()
+
+    def die_opening(self, directory, end, rows, *args):
+        """`faulty_pool` with one worker, whose forked processes end when they open a path that ends in `end`: the
+        pool's output and log, after checking that a process did end so."""
+        got, err, marks = self.faulty_pool(directory, {"DIE_OPENING": end}, rows, *args)
+        self.assertEqual(marks[0].rsplit("/", 1)[-1], end[1:])
+        return got, err
+
+    def test_a_spare_that_ends_before_it_opens_its_fifos_leaves_the_pool_going(self):
+        # A spare forked on demand opens its two fifos as the pool opens their other ends, each waiting in its open for
+        # the other. One that ended before it had opened both, killed from outside or out of file descriptors, left the
+        # pool waiting in its own open for ever, and the batch never ended (B891). `boom` ends worker 0, spare 1 takes
+        # over and forks spare 2, and the library ends spare 2 at its first open (the pool waited to write) or at its
+        # second (the pool waited to read). The pool goes on with spare 1.
+        rows = [dict(id="boom", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial\n")]
+        rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                      cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            for end in ("/w2.req", "/w2.res"):
+                got, err = self.die_opening(directory, end, rows, "--spares", "2")
+                self.assertEqual({k: v["ok"] for k, v in got.items()},
+                                 {"boom": False, "g1": True, "g2": True, "g3": True}, (end, got, err))
+                self.assertIn("[leaner] spare 1 could not fork a replacement", err, end)
+
+    def test_a_worker_that_ends_before_it_opens_its_fifos_at_the_start_leaves_the_pool_going(self):
+        # The pool opens the fifos of the workers it forks at its start as they open theirs, and a worker that ended
+        # before it had opened both left the pool waiting at its start for ever: nothing was answered (B894). The
+        # library ends worker 0 at its first open, whose lane then takes spare 1 before it sends anything, or spare 1 at
+        # its second, which the pool then leaves out of its spares. Without a spare, the lane of a worker that ended
+        # has nothing to send to, and the requests are answered as left unchecked, at once.
+        rows = [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                     cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            for end, worker in (("/w0.req", 0), ("/w1.res", 1)):
+                got, err = self.die_opening(directory, end, rows, "--spares", "1")
+                self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": True, "g2": True, "g3": True},
+                                 (end, got, err))
+                self.assertIn(f"[leaner] worker {worker} ended before it opened its fifos", err, end)
+            got, err = self.die_opening(directory, "/w0.req", rows, "--spares", "0")
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": False, "g2": False, "g3": False}, (got, err))
+            self.assertIn("[leaner] worker 0 ended before it opened its fifos", err)
+
+    def test_a_worker_that_is_never_forked_at_the_start_leaves_the_pool_going(self):
+        # The pool forks its workers as a tree: of two, worker 0 forks worker 1. A worker that could not fork raised an
+        # error, and one killed as it forked left the slot of the worker it was to fork empty, which the pool's watch
+        # passed over: either way the pool waited for ever for worker 1's fifos (B894, found by a review of the fixes).
+        # Now a worker that cannot fork goes on alone, and the pool goes on without the workers that were never forked:
+        # with worker 0 when it could not fork worker 1; without a worker when worker 0 ended forking it, the requests
+        # then answered as left unchecked.
+        rows = [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                     cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            got, err, marks = self.faulty_pool(directory, {"FAIL_FORKING": "1"}, rows, "--spares", "0", jobs=2)
+            self.assertEqual(marks, ["fork"], err)
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": True, "g2": True, "g3": True}, (got, err))
+            self.assertIn("[leaner] worker 1 was never forked", err)
+            got, err, marks = self.faulty_pool(directory, {"DIE_FORKING": "1"}, rows, "--spares", "0", jobs=2)
+            self.assertEqual(marks, ["fork"], err)
+            self.assertEqual({k: v["ok"] for k, v in got.items()}, {"g1": False, "g2": False, "g3": False}, (got, err))
+            self.assertIn("[leaner] worker 0 ended before it opened its fifos", err)
+            self.assertIn("[leaner] worker 1 was never forked", err)
+
+    def test_a_spare_that_cannot_open_its_fifos_leaves_the_pool_going(self):
+        # A spare forked on demand that could not open its fifos, out of file descriptors, raised an error that went back
+        # up through the code that had forked it, to the end of the pool's own: there it removed the pool's scratch
+        # directory, with every fifo in it. The pool, waiting in its open of the spare's, could then not meet them, and
+        # the batch never ended (B895, found by a review of the fixes). Now a worker ends where its error is raised. As
+        # for B891, `boom` ends worker 0, spare 1 takes over and forks spare 2, whose first or second open fails.
+        rows = [dict(id="boom", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial\n")]
+        rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                      cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory(prefix="leaner-die-") as directory:
+            for end in ("/w2.req", "/w2.res"):
+                got, err, marks = self.faulty_pool(directory, {"FAIL_OPENING": end}, rows, "--spares", "2")
+                self.assertEqual([m.rsplit("/", 1)[-1] for m in marks], [end[1:]], err)
+                self.assertEqual({k: v["ok"] for k, v in got.items()},
+                                 {"boom": False, "g1": True, "g2": True, "g3": True}, (end, got, err))
+                self.assertIn("[leaner] a worker ends:", err, end)
+                self.assertIn("[leaner] spare 1 could not fork a replacement", err, end)
+
+    def test_a_worker_that_dies_with_no_spare_left_hands_its_requests_to_the_other_workers(self):
+        # Once the spares were used up, a worker that died failed the requests it held behind the one it died on: they
+        # were answered `worker died and no spare was available`, not checked, while the other worker, alive, could
+        # check them, and the batch exited 0 (B540). They go to the other workers now, as a retiring worker's do.
+        # `boom`, the heaviest, is dealt first; its lane sends it the next three requests (a window of 4) while it
+        # sleeps, and the other lane finds the queue empty long before `boom` ends its worker. With one worker none is
+        # left to take them: they are answered as before, the rest `not attempted`, and the batch exits 1.
+        pad = "-- " + "z" * 4000 + "\n"
+        rows = [dict(id="boom", statement="True", target="t", cmd=pad + (
+                    "#eval show IO Unit from do\n  IO.sleep 600\n  IO.Process.exit 1\n\n"
+                    "theorem t : True := trivial\n"))]
+        rows += [dict(id=f"g{i}", statement=f"({i} : Nat) = {i}", target=f"g{i}",
+                      cmd=f"theorem g{i} : ({i} : Nat) = {i} := rfl\n") for i in range(1, 25)]
+        for jobs in ("2", "1"):
+            with tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", jobs,
+                                    "--spares", "0", "--window", "4", "--no-affinity", "--scratch", scratch],
+                                   input="".join(json.dumps(r) + "\n" for r in rows), text=True, capture_output=True,
+                                   timeout=120)
+            got = {r["id"]: r for r in map(json.loads, p.stdout.splitlines())}
+            self.assertEqual(sorted(got), sorted(r["id"] for r in rows), (jobs, p.stderr))
+            self.assertIn("worker died (crash", " ".join(got["boom"]["errors"]), (jobs, got["boom"]))
+            # The requests it held behind `boom`, as its lane's log line counts them.
+            line = [l for l in p.stderr.splitlines() if "died with no spare left; " in l]
+            held = int(line[0].split("; ")[1].split()[0]) if line else 0
+            self.assertGreaterEqual(held, 1, (jobs, p.stderr))
+            goods = [r for k, r in got.items() if k != "boom"]
+            if jobs == "2":
+                self.assertEqual([r["id"] for r in goods if not r["ok"]], [], (p.stdout, p.stderr))
+                self.assertEqual(p.returncode, 0, p.stderr)
+            else:
+                self.assertEqual(p.returncode, 1, p.stderr)
+                reasons = {}
+                for r in goods:
+                    self.assertEqual((r["ok"], r.get("checked")), (False, False), r)
+                    reasons[r["errors"][0]] = reasons.get(r["errors"][0], 0) + 1
+                self.assertEqual(reasons, {"worker died and no spare was available": held,
+                                           "not attempted (all workers exhausted)": 24 - held}, p.stdout)
 
     def test_an_acceptance_with_no_time_to_elaborate_again_is_undecided(self):
         # An elaboration accepted after overflowing a limit only through recorded charges is made again doing the work
@@ -1701,7 +4231,8 @@ class SpeedFeatures(unittest.TestCase):
 
         def run(*more):
             got = batch([request(name, text) for name, text in rows.items()],
-                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more, env={"LEANER_ROW_HEARTBEATS": "1"})
+                        "--mode", "pool", "--jobs", "1", "--spares", "0", *more,
+                        env={"LEANER_ROW_HEARTBEATS": "1", **ADDED_OPTIONS})
             return {r["id"]: r for r in got}
 
         for got in (run(), run("--no-shared-instances")):
@@ -1722,7 +4253,7 @@ class SpeedFeatures(unittest.TestCase):
 
         def charged(cmd, *more):
             got = batch([dict(request("p", cmd), statement=statement)], "--mode", "pool", "--jobs", "1", "--spares", "0",
-                        *more, env={"LEANER_ROW_HEARTBEATS": "1"})[0]
+                        *more, env={"LEANER_ROW_HEARTBEATS": "1", **ADDED_OPTIONS})[0]
             self.assertTrue(got["ok"], got)
             return got["hb"]
 
@@ -1757,8 +4288,9 @@ class SpeedFeatures(unittest.TestCase):
             return limit + simp if name == "simp" else probe.format(name=name, limit=limit, **probes[name])
 
         rows = {name: text(name) for name in ("defeq", "appm", "simp")}
-        memos = {"defeq": "LEANER_DISABLE_DEFEQ_FAILURE_MEMO", "simp": "LEANER_DISABLE_REWRITE_MEMO",
-                 "unfold": "LEANER_DISABLE_UNFOLDABLE_MEMO"}
+        # The failure memo is off unless `LEANER_DEFEQ_FAILURE_MEMO=1` (B763): its runs turn it on.
+        memos = {"defeq": ({"LEANER_DEFEQ_FAILURE_MEMO": "1"}, {}), "simp": ({}, {"LEANER_DISABLE_REWRITE_MEMO": "1"}),
+                 "unfold": ({}, {"LEANER_DISABLE_UNFOLDABLE_MEMO": "1"})}
 
         def run(env, *more):
             got = {r["id"]: r for r in batch([request(name, text) for name, text in rows.items()],
@@ -1770,12 +4302,13 @@ class SpeedFeatures(unittest.TestCase):
 
         shared = run({})
         alone = run({}, "--no-shared-instances")
-        for memo, switch in memos.items():
-            without = run({switch: "1"})
+        for memo, (on, off) in memos.items():
+            with_memo = run(on) if on else shared
+            without = run(off)
             for name in rows:
                 # The memo of the row's own step answers most of it, and each row asks `whnf` for constants.
                 with self.subTest(memo=memo, row=name):
-                    self.assertGreaterEqual(shared[name], without[name] * 95 // 100, (shared[name], without[name]))
+                    self.assertGreaterEqual(with_memo[name], without[name] * 95 // 100, (with_memo[name], without[name]))
         for name in rows:
             with self.subTest(row=name):
                 self.assertGreaterEqual(shared[name], alone[name] * 90 // 100, (shared[name], alone[name]))
@@ -1899,6 +4432,51 @@ class SpeedFeatures(unittest.TestCase):
                                      timeout=120, env=env)
             self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
 
+    def test_a_power_refused_while_function_information_is_computed_is_reported_as_lean_reports_it(self):
+        # The parameter `p` of `atHuge` and `atBig` has a type that reduces once a power of 2 is evaluated, which
+        # `exponentiation.threshold` refuses above 256, with a warning. Lean computes the `FunInfo` of a constant at
+        # universe metavariables in the run, where the warning is an error under `warningAsError`. Leaner realized it in
+        # the imports' environment, under the imports' options: `lean` reported a warning only, the checker nothing, and
+        # a power above a threshold that the run had lowered was evaluated (B815).
+        library = ("def Kind (n : Nat) : Type 1 := Nat.rec (motive := fun _ => Type 1) Type (fun _ _ => Type) n\n"
+                   "axiom Fam (n : Nat) : Kind n\n"
+                   "axiom atHuge.{u} (α : Sort u) (p : Fam (Nat.pow 2 300)) : Nat\n"
+                   "axiom atBig.{u} (α : Sort u) (p : Fam (Nat.pow 2 100)) : Nat\n")
+
+        def asks(constant, options):
+            return (f"{options}theorem proof : True := by\n  run_tac do\n"
+                    f"    discard <| Lean.Meta.getFunInfo (.const ``{constant} [← Lean.Meta.mkFreshLevelMVar])\n  trivial\n")
+
+        strict = "set_option warningAsError true\n"
+        lowered = strict + "set_option exponentiation.threshold 50\n"
+        with tempfile.TemporaryDirectory(prefix="leaner-refused-power-") as directory:
+            Path(directory, "Powers.lean").write_text(library)
+            env = dict(os.environ, LEAN_PATH=directory)
+            built = subprocess.run([LEAN, "-o", "Powers.olean", "Powers.lean"], cwd=directory,
+                                   text=True, capture_output=True, timeout=120, env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = []
+            for name, constant, options, refused in (
+                    ("huge", "atHuge", strict, "exponent 300 exceeds the threshold 256"),
+                    ("huge-again", "atHuge", strict, "exponent 300 exceeds the threshold 256"),
+                    ("lowered", "atBig", lowered, "exponent 100 exceeds the threshold 50"), ("big", "atBig", strict, None)):
+                rows.append((request(name, asks(constant, options)), refused))
+                Path(directory, "Run.lean").write_text("import Lean\nimport Powers\n" + asks(constant, options))
+                with self.subTest(lean=name):
+                    done = subprocess.run([LEAN, "Run.lean"], cwd=directory, text=True, capture_output=True,
+                                          timeout=120, env=env)
+                    self.assertEqual(done.returncode, 1 if refused else 0, done.stdout + done.stderr)
+                    self.assertIn(f"error: {refused}" if refused else "", done.stdout)
+            done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "pool", "--jobs", "1", "--imports", "Lean,Powers"],
+                                  input="".join(json.dumps(row) + "\n" for row, _ in rows), cwd=directory, text=True,
+                                  capture_output=True, timeout=120, env=env)
+            answers = {answer["id"]: answer for answer in map(json.loads, done.stdout.splitlines())}
+            for row, refused in rows:
+                with self.subTest(checker=row["id"]):
+                    answer = answers[row["id"]]
+                    self.assertEqual(answer["ok"], refused is None, answer)
+                    self.assertIn(refused or "", json.dumps(answer["errors"]))
+
     def test_a_smart_unfolding_definition_on_a_theorems_branch_keeps_the_function_information_lean_computes(self):
         # The `FunInfo` of an imported constant at universe metavariables is realized in the imports' environment
         # unless the run declares the smart-unfolding definition `c._sunfold` of an imported `c`, which makes `whnf`
@@ -1939,6 +4517,29 @@ class SpeedFeatures(unittest.TestCase):
                 checked = subprocess.run([LEAN, "Run.lean"], cwd=directory, text=True, capture_output=True,
                                          timeout=120, env=env)
                 self.assertEqual((checked.returncode, checked.stdout + checked.stderr), (0, ""))
+
+    def test_a_modules_olean_does_not_depend_on_how_many_task_threads_lean_has(self):
+        # While a theorem's proof is still being elaborated, its branch counts as declaring the smart-unfolding
+        # definition of an imported constant, so the next command computes the `FunInfo` of an imported constant at
+        # universe metavariables in the run instead of realizing it, and the computation drew names from the run's
+        # generator: the run's later names, and the compiled code's names in the `.olean`, depended on whether the
+        # proof had ended, which with one task thread it had not. `lean -j1` wrote another `.olean` than `-j2` and
+        # `-j4`, and Lake's resident worker, with one thread, another than `lake --fresh` (B523).
+        source = ("private def witness : Nat := 0\ndef value0 : Nat := witness + 1\n"
+                  "theorem spec0 (n : Nat) : n + witness = n + 0 := by rfl\n"
+                  "def check (xs : Array Nat) : IO Unit := do\n  let s := xs.foldl (· + ·) 0\n"
+                  "  unless s > 0 do\n    throw <| IO.userError \"empty\"\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_NUM_THREADS")}
+        with tempfile.TemporaryDirectory(prefix="leaner-olean-threads-") as directory:
+            Path(directory, "Threads.lean").write_text(source)
+            oleans = {}
+            for threads in (1, 2, 4):
+                built = subprocess.run([LEAN, f"-j{threads}", "-o", f"Threads{threads}.olean", "Threads.lean"],
+                                       cwd=directory, text=True, capture_output=True, timeout=120, env=env)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                oleans[threads] = Path(directory, f"Threads{threads}.olean").read_bytes()
+            self.assertEqual({threads: olean == oleans[4] for threads, olean in oleans.items()},
+                             {1: True, 2: True, 4: True}, {threads: len(olean) for threads, olean in oleans.items()})
 
     def test_a_library_searchs_heartbeats_do_not_depend_on_the_searches_before_it(self):
         # A worker keeps `exact?`'s import tree, and the nodes searches expand in it, for later requests. Expanding
@@ -2100,6 +4701,314 @@ class SpeedFeatures(unittest.TestCase):
         self.assertEqual(sorted(plain["warnings"]), [f"note {i}" for i in range(6)])
         self.assertEqual(sorted(helped["warnings"]), sorted(plain["warnings"]))
 
+    def test_block_helpers_leave_a_block_inside_try_to_the_try(self):
+        # Inside `try`, a `haveI … := by` block that fails throws, and `try` backtracks over it. Block helpers shared
+        # such blocks: with the fork gate at 50 ms, the parent took the second block, which fails, and the helper,
+        # which left it, went on inside `try` and proved `2 = 2` there as its block 2. The parent, back after `try`,
+        # numbered the next `have h2 : 2 = 2` block 2 as well, left it to the helper, and settled it with that
+        # proof: its `fail`, which `lean` reports, never ran, and the proof was accepted (B634). With the gate at 0 the
+        # helper took the failing block, the parent went on inside `try` over its placeholder, and the failure `lean`
+        # backtracks over was logged where the blocks joined: a proof `lean` accepts was refused (B642).
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(last):
+            return (nap + "theorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  try\n    haveI h1 : True := by\n      nap 400\n      fail \"x\"\n"
+                    "    clear h1\n    haveI h2 : 2 = 2 := by rfl\n    skip\n"
+                    f"  {last}\n  trivial")
+
+        cases = {"B634": (case('have h2 : 2 = 2 := by fail "lean fails here"'), False),
+                 "B642": (case("have h3 : 3 = 3 := by rfl"), True)}
+        for name, (cmd, accepted) in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                                   "--block-helpers", "1", env=env)
+                    # A helper forked (none is while every hardware thread is busy): the case of this test (B677).
+                    self.assertIn("forked helper", trace)
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
+    def test_block_helpers_prove_a_refused_block_under_its_own_options(self):
+        # A `let` whose value holds a block is a placeholder in one process and a proof in the other, so the
+        # statement of each block after it differs between them, and the parent refuses the helper's report and
+        # proves the block itself where the blocks join. It did so under the join's contexts: `with_reducible` and
+        # `set_option maxRecDepth 40 in` around the block were lost there, and proofs `lean` rejects ("Type
+        # mismatch", "maximum recursion depth") were accepted once the helper took the block (B635).
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(block):
+            return (nap + "def c : Nat := 5\ntheorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  let x : True :=\n    have h : True := by\n      nap 400\n      trivial\n    h\n"
+                    f"  {block}\n  have h3 : True := by trivial\n  trivial")
+
+        cases = {"with_reducible": case("with_reducible have h2 : c = 5 := by exact rfl"),
+                 "maxRecDepth": case("set_option maxRecDepth 40 in have h2 : (List.replicate 60 1).length = 60 := by simp")}
+        for name, cmd in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertFalse(plain["ok"], name)
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                                   "--block-helpers", "1", env=env)
+                    # A helper forked, and at gate 50 it proved the block whose report the parent refused: the case of
+                    # this test (B677).
+                    self.assertIn("forked helper", trace)
+                    if fork_after == "50":
+                        self.assertIn("a report made for another statement", trace)
+                    # A block that a helper proves numbers the metavariables of its messages after those the helper
+                    # made (`?m.18` for `lean`'s `?m.14`, docs/performance.md).
+                    self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])),
+                                     (plain["ok"], anonymous_mvars(plain["errors"])))
+
+    def test_block_helpers_fork_for_no_candidate_that_compares_messages(self):
+        # `#guard_msgs` compares its command's messages with a text. A block that a helper proves numbers the anonymous
+        # metavariables of its messages after those the helper made, which are not `lean`'s: here the parent proves
+        # `h0`, whose elaboration makes metavariables, and the helper, which left `h0`, proves `h1`, whose error reads
+        # `@Eq ?m.11 …` where `lean`'s reads `@Eq ?m.15 …`. With one helper the candidate that puts the proof under
+        # `#guard_msgs`, which `lean` accepts, was refused ("Docstring on `#guard_msgs` does not match generated
+        # message", B673): a candidate that runs `#guard_msgs` now forks no helpers.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        theorem = ("theorem proof : True := by\n"
+                   "  have h0 : True := by\n    nap 200\n    exact id (id (id (id trivial)))\n"
+                   "  have h1 : c = 5 := by\n    with_reducible exact rfl\n"
+                   "  have h2 : True := by trivial\n  have h3 : True := by trivial\n  trivial\n")
+        pre = nap + "def c : Nat := 5\n"
+        plain = batch([request("plain", pre + theorem)], "--mode", "pool", "--jobs", "1")[0]
+        self.assertFalse(plain["ok"])
+        [message] = plain["errors"]
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        # Without `#guard_msgs`, a helper forks and the message names other metavariables: the case of this test.
+        [helped], trace = traced_batch([request("plain", pre + theorem)], "--mode", "pool", "--jobs", "1",
+                                       "--block-helpers", "1", env=eager)
+        self.assertIn("forked helper", trace)
+        self.assertEqual((helped["ok"], anonymous_mvars(helped["errors"])), (False, anonymous_mvars([message])))
+        self.assertNotEqual(helped["errors"], [message], trace)
+        guarded = pre + f"/--\nerror: {message}\n-/\n#guard_msgs in\n" + theorem
+        for helpers in ((), ("--block-helpers", "1")):
+            with self.subTest(helpers=bool(helpers)):
+                got = batch([request("guarded", guarded)], "--mode", "pool", "--jobs", "1", *helpers, env=eager)[0]
+                self.assertEqual((got["ok"], got["errors"]), (True, []))
+
+    def test_block_helpers_prove_a_refused_block_in_its_scope(self):
+        # `open … in` and `classical` around a block change the environment, and change it back after the block: the
+        # scoped instances that `open Foo in` turns on, and the instance `classical` adds. A block whose helper's report
+        # the parent refused (the `let` holding a block makes every later statement differ between the processes, as in
+        # B635's test) was proved again where the blocks join, without them: `decide` no longer met `Foo`'s instance,
+        # which it cannot reduce, and a proof `lean` rejects was accepted; a proof that needs `classical`'s instance
+        # was refused (B674). Such an elaboration is made again without helpers, which decides.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        scoped = ("namespace Foo\nnoncomputable scoped instance (priority := high) badDec (a b : Nat) : "
+                  "Decidable (a = b) :=\n  Classical.propDecidable _\nend Foo\ndef P : Prop := ∀ n : Nat, n = n\n")
+
+        def case(block):
+            return (nap + scoped + "theorem proof : True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n"
+                    "  let x : True :=\n    have h : True := by\n      nap 400\n      trivial\n    h\n"
+                    f"  {block}\n  have h3 : True := by trivial\n  trivial\n")
+
+        cases = {"open": (case("open Foo in have h2 : (2 : Nat) + 2 = 4 := by decide"), False),
+                 "classical": (case("classical have h2 : True := by exact if P then trivial else trivial"), True)}
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="50", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for name, (cmd, accepted) in cases.items():
+            plain = batch([request(name, cmd)], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            with self.subTest(case=name):
+                [helped], trace = traced_batch([request(name, cmd)], "--mode", "pool", "--jobs", "1",
+                                               "--block-helpers", "1", env=eager)
+                # The helper proved `h2`, and the parent refused its report: the case of this test.
+                self.assertIn("block 2: a report made for another statement", trace)
+                self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
+    def test_block_helpers_leave_the_blocks_theorems_out_of_a_files_decls(self):
+        # A verdict's `decls` leaves out the blocks' own theorems (`t._pb.1.3`) and what is named under them
+        # (docs/performance.md), as a candidate's always did; a whole file's (`--strict --files`) listed them (B676).
+        text = ("theorem t : True := by\n" +
+                "".join(f"  have _h{i} : ∀ a b c d : Nat, a + 2 * b + 3 * c + 4 * d + {i} ≥ {i} + a := by\n    omega\n"
+                        for i in range(6)) + "  trivial\n")
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        [got], trace = traced_batch([dict(id="file", cmd=text)], "--mode", "pool", "--jobs", "1", "--block-helpers", "1",
+                                    "--strict", "--files", env=eager)
+        self.assertTrue(got["ok"], got["errors"])
+        # A file's theorem prints its trace as messages. A helper proved a block: the parent claimed fewer than six.
+        log = trace + "\n".join(got["warnings"])
+        self.assertIn("forked helper", log)
+        self.assertLess(log.count("claimed by parent"), 6, log)
+        self.assertIn("t", got["decls"])
+        self.assertEqual([d for d in got["decls"] if "_pb" in d.split(".")], [])
+
+    def test_a_candidates_own_names_with_a_pb_part_are_in_its_decls(self):
+        # Only a block's theorem (`t._pb.1.3`, whose numbers no source text can write) and what is named under it are
+        # left out of `decls`: any name with a `_pb` part was, a candidate's own `proof._pb.x` too (found by an audit
+        # of the docs).
+        cmd = "theorem proof._pb.x : True := trivial\ntheorem proof : True := proof._pb.x"
+        for args in ((), ("--files",)):
+            with self.subTest(args=args):
+                [got] = batch([request(cmd=cmd) if not args else dict(id="file", cmd=cmd)],
+                              "--mode", "pool", "--jobs", "1", *args)
+                self.assertTrue(got["ok"], got["errors"])
+                self.assertEqual(sorted(got["decls"]), ["proof", "proof._pb.x"], got)
+
+    def test_block_helpers_drop_a_block_whose_branch_is_rolled_back(self):
+        # `any_goals` runs its tactic on each goal and restores the state, messages included, where it fails. Here the
+        # block fails on the first goal (`h : b = false`), its error logged as `have` logs it, and `exact Or.inl rfl`
+        # then fails there, so `lean` drops the error with the branch and accepts the proof. With one helper and the
+        # fork gate at 0, the helper took that block, the parent left it and went on, and where the blocks joined the
+        # helper's report logged the error: the proof was refused (B646), and so it was when the block's error was a
+        # limit reached, which the block logs too. `all_goals` keeps the messages of a goal its tactic fails on, and
+        # `simp` those of its arguments, whose proofs are in the lemmas it uses: such blocks are still settled from
+        # their reports.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+        deep = ('open Lean Elab Tactic in\nelab "exact_or_deep " h:ident : tactic => do\n'
+                '  try evalTactic (← `(tactic| exact $h)) catch _ => throwMaxRecDepthAt (← getRef)\n')
+
+        def goals(combinator, tactic):
+            return (nap + deep + "theorem proof (b : Bool) : b = true ∨ b = false := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n  cases h : b\n"
+                    f"  {combinator} (\n    have h1 : b = true := by\n      nap 300\n      {tactic}\n"
+                    "    exact Or.inl rfl)\n"
+                    "  have h2 : True := by trivial\n  have h3 : True := by trivial\n  all_goals exact Or.inr rfl")
+
+        simp_arg = (nap + "theorem proof : (2 : Nat) + 0 = 2 ∧ True := by\n"
+                    "  have h0 : True := by\n    nap 100\n    trivial\n  have h1 : True := by trivial\n"
+                    "  simp only [(have e : (2 : Nat) + 0 = 2 := by { nap 300; rfl }; e), and_true]")
+        bools = "∀ b : Bool, b = true ∨ b = false"
+        cases = {"any_goals": (goals("any_goals", "exact h"), bools, True),
+                 "any_goals, a limit reached": (goals("any_goals", "exact_or_deep h"), bools, True),
+                 "all_goals": (goals("all_goals", "exact h"), bools, False),
+                 "simp argument": (simp_arg, "(2 : Nat) + 0 = 2 ∧ True", True)}
+        for name, (cmd, statement, accepted) in cases.items():
+            row = dict(id=name, cmd=cmd, target="proof", statement=statement)
+            plain = batch([row], "--mode", "pool", "--jobs", "1")[0]
+            self.assertEqual(plain["ok"], accepted, (name, plain["errors"]))
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    env = dict(LEANER_BLOCK_FORK_AFTER_MS=fork_after, LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+                    [helped], trace = traced_batch([row], "--mode", "pool", "--jobs", "1", "--block-helpers", "1",
+                                                   env=env)
+                    # At gate 0 a helper forked and took the block (at 50 the simp argument's proof forks none), and
+                    # `any_goals` rolled it back: the case of this test (B677).
+                    if fork_after == "0":
+                        self.assertIn("forked helper", trace)
+                        if name.startswith("any_goals"):
+                            self.assertIn("rolled back with its branch", trace)
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+
+    def test_block_helpers_leave_the_linters_what_is_in_every_block(self):
+        # A block a helper proves leaves no info tree in the parent, where the linters read the command's, so `simp`'s
+        # unused-argument linter missed the block's `simp [Nat.mul_comm]`. Under `--linters` with
+        # `set_option warningAsError true`, `lean` refuses the proof for that warning, and so does the pool, but with
+        # one helper forked at once the proof was accepted; and so it was in a `#guard_msgs` that expects no message,
+        # which `lean` fails (B647). Where the linters read info trees no block is proved apart; without `--linters`,
+        # where none are kept, and in a whole file under `--strict`, which keeps them but runs no linters, the blocks
+        # are still shared.
+        nap = 'open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+
+        def case(prefix):
+            return (nap + prefix + "theorem proof : True := by\n"
+                    "  have _h0 : True := by\n    nap 100\n    trivial\n"
+                    "  have _h1 : (2 : Nat) + 0 = 2 := by\n    nap 300\n    simp [Nat.mul_comm]\n"
+                    "  have _h2 : True := by trivial\n  have _h3 : True := by trivial\n  trivial")
+
+        eager = dict(LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for name, prefix in (("warningAsError", "set_option warningAsError true\n"), ("#guard_msgs", "#guard_msgs in\n")):
+            plain = batch([request(name, case(prefix))], "--mode", "pool", "--jobs", "1", "--linters")[0]
+            self.assertFalse(plain["ok"], name)
+            for fork_after in ("50", "0"):
+                with self.subTest(case=name, fork_after=fork_after):
+                    helped = batch([request(name, case(prefix))], "--mode", "pool", "--jobs", "1", "--linters",
+                                   "--block-helpers", "1", env=dict(eager, LEANER_BLOCK_FORK_AFTER_MS=fork_after))[0]
+                    self.assertEqual((helped["ok"], helped["errors"]), (plain["ok"], plain["errors"]))
+        strict_file = ("theorem t : True := by\n" +
+                       "".join(f"  have _h{i} : {i} + 0 = {i} := by\n    simp\n" for i in range(5)) + "  trivial\n")
+        for flags, row in (((), request("shared", case(""))), (("--strict", "--files"), dict(id="file", cmd=strict_file))):
+            with self.subTest(shared=flags), tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--scratch", scratch,
+                                    "--mode", "pool", "--block-helpers", "1", *flags],
+                                   input=json.dumps(row) + "\n", text=True, capture_output=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2", LEANER_PB_TRACE="1",
+                                                        LEANER_BLOCK_FORK_AFTER_MS="0", **eager))
+                got = json.loads(p.stdout.splitlines()[0])
+                self.assertEqual(got["ok"], True, p.stderr)
+                # A file's theorem is elaborated apart, as `lean` elaborates it, and what it prints is a message.
+                self.assertIn("forked helper", p.stderr + "".join(got["warnings"]))
+
+    def test_block_helpers_leave_a_proofs_blocks_under_its_kernel_limits(self):
+        # `lean` kernel-checks a block's proof as part of the theorem, under its `maxHeartbeats`: the block's proof
+        # below, which the header's tactic assigns unchecked, takes the kernel past 200,000 heartbeats, and `lean`
+        # refuses the theorem ("(kernel) deterministic timeout"), as the resident checker does without helpers. With
+        # one helper forked at once, `check-proof` checked the block's theorem on its own, without limits, and the
+        # proof that names it under them, and accepted (B636); `check-prepared` gives the kernel the block's proof
+        # in its place (B342).
+        header = ('open Lean Elab Tactic in\nelab "nap " n:num : tactic => IO.sleep n.getNat.toUInt32\n'
+                  'open Lean Elab Tactic in\nelab "refl_unchecked " n:num : tactic => do\n'
+                  '  (← getMainGoal).assign (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit n.getNat))\n'
+                  'set_option maxHeartbeats 200')
+        statement = "(List.range 3000).length = 3000"
+        proof = ("by\n  have _h0 : True := by\n    nap 100\n    trivial\n"
+                 f"  have h1 : {statement} := by\n    nap 300\n    refl_unchecked 3000\n"
+                 "  have _h2 : True := by trivial\n  have _h3 : True := by trivial\n  exact h1")
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        for helpers in ((), ("--block-helpers", "1")):
+            with self.subTest(helpers=bool(helpers)):
+                eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0",
+                             LEANER_PB_TRACE="1") if helpers else {}
+                p = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", *helpers], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(env, **eager))
+                try:
+                    self.assertEqual(json.loads(p.stdout.readline())["event"], "ready")
+
+                    def send(value):
+                        p.stdin.write(json.dumps(value) + "\n")
+                        p.stdin.flush()
+                        return json.loads(p.stdout.readline())
+
+                    handle = send(dict(id="p", op="prepare", target="t", statement=statement, header=header))["handle"]
+                    for op, field, text in (("check-prepared", "cmd", f"theorem t : {statement} := {proof}"),
+                                            ("check-proof", "proof", proof)):
+                        got = send(dict(id=op, op=op, handle=handle, **{field: text}))
+                        self.assertEqual((got["ok"], [e for e in got["errors"] if "deterministic timeout" in e] != []),
+                                         (False, True), (op, got))
+                finally:
+                    p.stdin.close()
+                    err = p.stderr.read()
+                    p.wait(timeout=60)
+                    p.stdout.close()
+                    p.stderr.close()
+                if helpers:
+                    self.assertIn("forked helper", err)
+
+    def test_block_helpers_keep_apart_lemmas_that_share_a_name(self):
+        # A numbered name such as `proof._simp_1` is given in each process to the first lemma it makes. With one
+        # helper, forked at the first block, the parent takes that block (the helper starts later) and naps in it, and
+        # its `simp only [Nat.lt_irrefl, ...]` makes the lemma `(n < n) = False` under the block's name; the helper
+        # takes the second and the third blocks. Between them the main proof needs that lemma again: the parent takes
+        # it from Lean's cache of auxiliary lemmas, the helper makes it as `proof._simp_1`, which its third block's
+        # proof names. The parent's next lemma, `(n <= n) = True`, is its own `proof._simp_1`, with which the third
+        # block was settled, and the kernel refused the proof at the end ("application type mismatch"), which `lean`
+        # accepts (B599).
+        cmd = ("theorem proof : True := by\n"
+               "  have h0 : ∀ a : Nat, ¬ (a < a) := by\n    sleep 1500\n    intro a\n"
+               "    simp only [Nat.lt_irrefl, not_false_eq_true]\n"
+               "  have h1 : True := by trivial\n"
+               "  have hb : ∀ b : Nat, ¬ (b < b) := fun b => Nat.lt_irrefl b\n"
+               "  simp only [Nat.lt_irrefl] at hb\n"
+               "  have h2 : ∀ c : Nat, ¬ (c < c) := by\n    intro c\n"
+               "    simp only [Nat.lt_irrefl, not_false_eq_true]\n"
+               "  have hc : ∀ d : Nat, d ≤ d := fun d => Nat.le_refl d\n"
+               "  simp only [Nat.le_refl] at hc\n"
+               "  trivial")
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0")
+        for flags in ((), ("--block-helpers", "1")):
+            with self.subTest(flags=flags):
+                verdict = batch([request("proof", cmd)], "--mode", "pool", "--jobs", "1", *flags, env=eager)[0]
+                self.assertTrue(verdict["ok"], (verdict["errors"], verdict["decls"]))
+
     def test_block_helpers_keep_the_kernel_checks_lean_makes(self):
         # A block a helper proved came back as a theorem of its own, which the kernel checked apart, its heartbeats
         # counted from 0, where `lean` checks a block's proof inside the proof that contains it, in one count: two
@@ -2177,6 +5086,71 @@ class SpeedFeatures(unittest.TestCase):
                                         env=eager)[0]
                         self.assertEqual(verdict["ok"], accepted, (verdict["errors"], verdict["decls"]))
 
+    def test_block_helpers_count_a_proofs_heartbeats_as_lean_does(self):
+        # `lean` proves the first of four identical `decide +kernel` blocks and takes the others' lemma from its cache:
+        # it accepts the proof under `maxHeartbeats 450` (its least is about 300 on v4.35.0). With two helpers forked
+        # at once, the processes proved the blocks from the state at the fork, each without the lemma that another
+        # made, and the parent added the heartbeats of each to the proof's count: about 670, and the pool, its strict
+        # files and the resident checker refused what `lean` accepts (B653). A helper's heartbeats are now a charge,
+        # and a proof whose count such charges take past its limit, or past half of it, is elaborated again without
+        # helpers, which decides. Under `maxHeartbeats 200` all refuse it, as `lean` does (B348). The limit is the
+        # pool's `--heartbeats`, which `--strict` lets a file have.
+        blocks = "".join(f"  have h{i} : (List.replicate 500 2).sum = 1000 := by decide +kernel\n" for i in range(4))
+        proof = "by\n" + blocks + "  trivial"
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        eager = dict(LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1", LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as directory:
+            path = Path(directory, "Same.lean")
+            for m, accepted in ((200, False), (450, True)):
+                text = f"theorem proof : True := {proof}"
+                path.write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false",
+                                      f"-DmaxHeartbeats={m}", str(path)],
+                                     capture_output=True, text=True, timeout=120, env=env)
+                self.assertEqual(run.returncode == 0, accepted, (m, run.stdout))
+                for helpers in ((), ("--block-helpers", "2")):
+                    run_env = dict(env, LEAN_NUM_THREADS="2", **(eager if helpers else {}))
+                    for files in (False, True):
+                        with self.subTest(limit=m, files=files, helpers=bool(helpers)), \
+                                tempfile.TemporaryDirectory(prefix="leaner-batch-") as scratch:
+                            row = dict(id="file", cmd=text) if files else request("same", text)
+                            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--scratch",
+                                                scratch, "--mode", "pool", "--heartbeats", str(m), *helpers,
+                                                *(("--strict", "--files") if files else ())],
+                                               input=json.dumps(row) + "\n", text=True, capture_output=True,
+                                               timeout=120, env=run_env)
+                            got = json.loads(p.stdout.splitlines()[0])
+                            self.assertEqual(got["ok"], accepted, (got["errors"], p.stderr[-2000:]))
+                            # A file elaborated again reports that elaboration's messages, which name no helper.
+                            if helpers and not (files and accepted):
+                                self.assertIn("forked helper", p.stderr + "".join(got["warnings"]))
+                    with self.subTest(limit=m, resident=True, helpers=bool(helpers)):
+                        p = subprocess.Popen([LEAN, "-j1", "--turbo", "--imports", "Lean", *helpers], stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=run_env)
+                        try:
+                            self.assertEqual(json.loads(p.stdout.readline())["event"], "ready")
+
+                            def send(value):
+                                p.stdin.write(json.dumps(value) + "\n")
+                                p.stdin.flush()
+                                return json.loads(p.stdout.readline())
+
+                            handle = send(dict(id="p", op="prepare", target="t", statement="True",
+                                               header=f"set_option maxHeartbeats {m}"))["handle"]
+                            for op, field, value in (("check-prepared", "cmd", f"theorem t : True := {proof}"),
+                                                     ("check-proof", "proof", proof)):
+                                got = send(dict(id=op, op=op, handle=handle, **{field: value}))
+                                with self.subTest(op=op):
+                                    self.assertEqual(got["ok"], accepted, got["errors"])
+                        finally:
+                            p.stdin.close()
+                            err = p.stderr.read()
+                            p.wait(timeout=60)
+                            p.stdout.close()
+                            p.stderr.close()
+                        if helpers:
+                            self.assertIn("forked helper", err)
+
     def test_the_heartbeats_of_a_candidates_snapshots_are_not_counted(self):
         # A candidate gets snapshots, which `lean` does not make (`internal.cmdlineSnapshots`), and what only they
         # need (promises, snapshot structures, saved states) was counted as heartbeats, about 130 for each tactic step
@@ -2204,6 +5178,78 @@ class SpeedFeatures(unittest.TestCase):
             with self.subTest(least=low, flags=flags):
                 verdict = batch([request("skips", case(low))], "--mode", "pool", "--jobs", "1", *flags)[0]
                 self.assertTrue(verdict["ok"], verdict["errors"])
+
+    def test_a_task_lean_runs_on_another_thread_is_not_counted_in_the_requests_heartbeats(self):
+        # A worker is single-threaded, so it runs on the request's thread the tasks `lean` runs on another thread
+        # (`IO.asTask`, a `mapTask` or `bindTask` that is not `sync`, at once or when what it waits for is resolved),
+        # and what they allocated was counted as the request's heartbeats, which `lean` counts on that other thread.
+        # Under `maxHeartbeats 100`, `lean` accepts a proof that waits for a task allocating a million objects, and
+        # the pool refused it. `simp [f]` on a function `f` the candidate defines realizes `f`'s equation lemmas,
+        # whose kernel check `lean` runs as a task: about 18,000 heartbeats in `lean` and 135,000 in the pool
+        # (v4.35.0), which refused it under `maxHeartbeats 60` (B755). A `sync` map of a finished task runs on the
+        # calling thread in `lean` too, and both refuse that proof.
+        spin = ("def work (n : Nat) : Nat := (List.range n).length\n\n"
+                "open Lean Elab Tactic in\n"
+                "elab \"spin \" k:num : tactic => do\n"
+                "  let n := 1000000 + (← IO.getNumHeartbeats) % 2\n"
+                "  match k.getNat with\n"
+                "  | 0 => discard <| IO.wait (← IO.asTask (do let _ ← IO.monoNanosNow; pure (work n)))\n"
+                "  | 1 => discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) (Task.pure ()))\n"
+                "  | 2 => discard <| IO.wait (← IO.bindTask (Task.pure ()) (fun _ => pure (Task.pure (.ok (work n)))))\n"
+                "  | 3 =>\n"
+                "    let p ← IO.Promise.new\n"
+                "    let t ← IO.mapTask (fun (_ : Option Unit) => pure (work n)) p.result?\n"
+                "    p.resolve ()\n"
+                "    discard <| IO.wait t\n"
+                "  | _ => discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) (Task.pure ()) (sync := true))\n"
+                "  Core.checkSystem \"spin\"\n\n")
+        cases = [(name, spin + f"set_option maxHeartbeats 100 in\ntheorem proof : True := by\n  spin {k}\n  trivial")
+                 for k, name in enumerate(("asTask", "mapTask", "bindTask", "promise", "sync"))]
+        cases.append(("simp", "def f : Nat → Nat\n  | 0 => 1\n  | n+1 => f n + 1\n\n"
+                              "set_option maxHeartbeats 60 in\ntheorem proof : True := by\n"
+                              "  have : f 2 = 3 := by simp [f]\n  trivial"))
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-tasks-") as directory:
+            for name, text in cases:
+                Path(directory, "A.lean").write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "A.lean"],
+                                     capture_output=True, text=True, timeout=120, env=env, cwd=directory)
+                with self.subTest(case=name):
+                    self.assertEqual(run.returncode == 0, name != "sync", run.stdout)
+                    verdict = batch([request(name, text)], "--mode", "pool", "--jobs", "1")[0]
+                    self.assertEqual(verdict["ok"], run.returncode == 0, verdict["errors"])
+
+    def test_a_task_a_candidate_starts_has_ended_when_its_code_asks_in_a_single_threaded_worker(self):
+        # A single-threaded worker runs a task that a candidate starts to its end there and then (B755). Code that asks
+        # whether it has ended finds it ended, where `lean` finds it running while it sleeps, and a `sync` map of it
+        # runs on the calling thread, counted as the request's heartbeats, where `lean` runs it on the task's thread.
+        # `lean`'s verdict on such code depends on when its threads run, and Lean asks the same of its own tasks, so
+        # this is a documented limit (docs/checking.md, B764); `--mt-workers` checks such code as `lean` does.
+        probe = ("def work (n : Nat) : Nat := (List.range n).length\n\n"
+                 "open Lean Elab Tactic in\n"
+                 "elab \"probe \" k:num : tactic => do\n"
+                 "  let t ← IO.asTask (do IO.sleep 2000; pure ())\n"
+                 "  match k.getNat with\n"
+                 "  | 0 => if ← IO.hasFinished t then throwError \"ended\"\n"
+                 "  | 1 => unless ← IO.hasFinished t do throwError \"running\"\n"
+                 "  | _ =>\n"
+                 "    let n := 1000000 + (← IO.getNumHeartbeats) % 2\n"
+                 "    discard <| IO.wait (← IO.mapTask (fun _ => pure (work n)) t (sync := true))\n"
+                 "    Core.checkSystem \"probe\"\n\n")
+        cases = {name: probe + f"set_option maxHeartbeats 200 in\ntheorem proof : True := by\n  probe {k}\n  trivial"
+                 for k, name in enumerate(("running", "ended", "sync"))}
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAN_PATH", "LEAN_SYSROOT")}
+        with tempfile.TemporaryDirectory(prefix="leaner-task-state-") as directory:
+            for name, text in cases.items():
+                Path(directory, "A.lean").write_text("import Lean\n" + text + "\n")
+                run = subprocess.run([LEAN, "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", "A.lean"],
+                                     capture_output=True, text=True, timeout=120, env=env, cwd=directory)
+                with self.subTest(case=name):
+                    self.assertEqual(run.returncode == 0, name != "ended", run.stdout)
+                    single = batch([request(name, text)], "--mode", "pool", "--jobs", "1")[0]
+                    self.assertEqual(single["ok"], name == "ended", single["errors"])
+                    multi = batch([request(name, text)], "--mode", "pool", "--mt-workers", "--jobs", "1")[0]
+                    self.assertEqual(multi["ok"], run.returncode == 0, multi["errors"])
 
     def test_a_candidates_heartbeats_do_not_depend_on_the_candidates_of_its_statement_before_it(self):
         # A statement's candidates keep their snapshots for the next (`--candidate-snapshots`), and a candidate that
@@ -2358,7 +5404,8 @@ class SpeedFeatures(unittest.TestCase):
     def test_tactic_strict_policy_is_the_batch_strict_policy(self):
         # Spellings of library search and native evaluation that name neither in a keyword.
         refused = {"exact exact?%": "search", "grind +suggestions": "search", "solve_by_elim +suggestions": "search",
-                   "decide (config := ⟨false, true, true, false⟩)": "option-value"}
+                   "∎": "search", "suggestions": "search", "decide (config := ⟨false, true, true, false⟩)": "option-value",
+                   "grind (config := { 4 := true })": "option-value", "simpa ? using (rfl : (2 : Nat) + 2 = 4)": "search"}
         with Server("--mode", "tactic", "--strict") as p:
             root = p.call(op="init", decl="theorem sum : (2 : Nat) + 2 = 4 := by")
             for tactic, rule in refused.items():
@@ -2439,6 +5486,17 @@ class SpeedFeatures(unittest.TestCase):
             self.assertIn("cases", r["error"])
             self.assertTrue(p.call(op="apply", state=root["state"], tactic="rfl")["proved"])
 
+    def test_text_after_a_tactic_is_refused_as_lean_says_it(self):
+        # Text after the tactics, a command say, does not parse. Its error doubled its first word, "expected expected
+        # end of file": the end-of-file parser's own message after the "expected" of every parse error (B619).
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem named : True := by")
+            for tactic, where in (("trivial\n\ntheorem x : False := sorry", "3:0"), ("trivial)", "1:7")):
+                r = p.call(op="apply", state=root["state"], tactic=tactic)
+                self.assertEqual((r["ok"], r["error"]),
+                                 (False, f"tactic does not parse: <tactic>:{where}: expected end of input"), r)
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="trivial")["proved"])
+
     def test_tactic_timeout(self):
         with Server("--mode", "tactic", "--tactic-lanes", "2") as p:
             root = p.call(op="init", decl="theorem timed : True := by")
@@ -2461,6 +5519,124 @@ class SpeedFeatures(unittest.TestCase):
                 many = p.call(op="apply_many", state=root["state"], tactics=[slow, "skip"], timeout_ms=200)
                 self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
                 self.assertIn("200 ms", many["results"][0]["error"], many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_a_step_stopped_in_the_kernel_is_answered_before_its_caches_are_freed(self):
+        # A step stopped in the kernel was answered only once the kernel had freed the caches its check had filled,
+        # which takes about two thirds as long as filling them: `decide +kernel` on the length of a list of 200,000
+        # numbers, stopped at its 3,000 ms deadline, then freed them for more than the second the server allows, and
+        # the watchdog ended the server with status 124 (at 4.0 s on an M5 Max), although the kernel had stopped at its
+        # deadline. They are now freed once the step is answered, or by a lane of `apply_many` once its watchdog is
+        # disarmed: the step fails in time and the server goes on, with one lane or two (B399). The list here has
+        # 400,000 numbers, whose check outlasts the deadline; a check that ends before it is the next test's.
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), Server("--mode", "tactic", "--tactic-lanes", lanes) as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 400000).length = 400000 := by")
+                began = time.monotonic()
+                late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=3000)
+                answered = time.monotonic() - began
+                self.assertEqual((late["ok"], late.get("exit"), "3000 ms deadline" in late.get("error", "")),
+                                 (False, None, True), late)
+                # Within the second past its timeout that the server gives a step.
+                self.assertLess(answered, 4.0, late)
+                many = p.call(op="apply_many", state=root["state"], tactics=["decide +kernel", "skip"], timeout_ms=3000)
+                self.assertEqual(([r["ok"] for r in many["results"]], many.get("exit")), ([False, True], None), many)
+                self.assertIn("3000 ms deadline", many["results"][0]["error"], many)
+                # The time reported for `skip` included the free of what the kernel kept for the candidate before it,
+                # 1,923 ms with one lane (B417).
+                self.assertLess(many["results"][1]["ms"], 500, many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_a_step_whose_check_ends_near_its_deadline_is_answered_in_time(self):
+        # As for a check (B403): a step whose kernel check ended shortly before the step's deadline freed the check's
+        # caches where it ended, past the deadline and the second the server allows, and the watchdog ended the server
+        # with status 124. `decide +kernel` on the length of a list of 200,000 numbers checks its lemma in the kernel
+        # twice, when the tactic adds it and when the step is judged, each check filling caches that take about two
+        # thirds as long again to free. The step is timed without a timeout, then applied with a timeout at 40% of that
+        # time, which comes while the first check's caches are freed (from about 30% to 50% of it): with timeouts of
+        # 4,085 and 4,106 ms, the step was answered about 1.0 s late, and the watchdog ended the server once (status
+        # 124). The step now fails at its deadline, and the server goes on.
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 200000).length = 200000 := by")
+            began = time.monotonic()
+            alone = p.call(op="apply", state=root["state"], tactic="decide +kernel")
+            took = time.monotonic() - began
+            self.assertTrue(alone.get("proved"), alone)
+            timeout_ms = round(400 * took)
+            began = time.monotonic()
+            late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=timeout_ms)
+            answered = time.monotonic() - began
+            self.assertEqual((late["ok"], late.get("exit")), (False, None), late)
+            self.assertLess(answered, timeout_ms / 1000 + 0.04 * took, (took, late))
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_an_isolated_step_stopped_in_the_kernel_is_answered_at_its_deadline(self):
+        # With `--isolate-tactics` a step runs first in a forked child, under the step's deadline and an alarm at the
+        # next whole second. The child freed what the kernel had built for a check that the deadline stopped before it
+        # answered, which takes about two thirds as long as building it did: `decide +kernel` on the length of a list
+        # of 400,000 numbers with `timeout_ms` 2,100 was answered when the alarm ended the child, 3.0 s after the step
+        # was sent (M5 Max). The child now keeps it and ends without freeing it (B411).
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        with Server("--mode", "tactic", "--isolate-tactics") as p:
+            root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 400000).length = 400000 := by")
+            began = time.monotonic()
+            late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=2100)
+            answered = time.monotonic() - began
+            self.assertEqual(late["ok"], False, late)
+            self.assertLess(answered, 2.7, late)
+            self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    def test_an_isolated_candidate_after_one_stopped_in_the_kernel_has_its_whole_budget(self):
+        # With `--isolate-tactics`, `apply_many` runs every candidate first in a forked child, then replays in the
+        # server, one after another and each under its own `timeout_ms`, those whose child succeeded. A replay stopped
+        # in the kernel keeps what the kernel built (B411), and the next candidate's replay freed it after its own
+        # budget had started, so the free, which takes about two thirds as long as building it did, used up most of
+        # that budget: with `timeout_ms` 3,000, the replay after one stopped in the kernel began with 1,056-1,105 ms
+        # left, and a candidate that needed 1.8 s there was answered as past its deadline (M5 Max). The free now comes
+        # before the budget starts (B411b).
+        preamble = "def slowList (n : Nat) : List Nat := (List.range n).map (· % 7)"
+        with tempfile.TemporaryDirectory(prefix="leaner-b411b-") as d:
+            first, second, left = (os.path.join(d, x) for x in ("first", "second", "left"))
+            # Each candidate leaves a mark in its child and does its work only when the server replays it: the first
+            # a kernel check that its deadline stops, the second a record of the deadline and the clock as it begins.
+            stopped = (f'run_tac do if ← System.FilePath.pathExists "{first}" then '
+                       f'Lean.Elab.Tactic.evalTactic (← `(tactic| decide +kernel)) else IO.FS.writeFile "{first}" ""')
+            timed = (f'run_tac do if ← System.FilePath.pathExists "{second}" then '
+                     f'IO.FS.writeFile "{left}" s!"{{← Lean.Turbo.getDeadline}} {{← Lean.Turbo.clockNs}}" '
+                     f'else IO.FS.writeFile "{second}" ""')
+            with Server("--mode", "tactic", "--isolate-tactics") as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem long : (slowList 400000).length = 400000 := by")
+                many = p.call(op="apply_many", state=root["state"], tactics=[stopped, timed], timeout_ms=3000)
+                self.assertEqual([r["ok"] for r in many["results"]], [False, True], many)
+                self.assertIn("3000 ms deadline", many["results"][0].get("error", ""), many)
+                deadline, now = map(int, Path(left).read_text().split())
+                self.assertGreater((deadline - now) / 1e6, 2400, many)
+                # Nor is the free counted in the time reported for the second candidate (B417).
+                self.assertLess(many["results"][1]["ms"], 500, many)
+                self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
+
+    @unittest.skipIf(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") < 12 << 30,
+                     "the server holds about 4.6 GB at its peak")
+    def test_a_step_stopped_deep_in_a_kernel_recursion_does_not_end_the_server(self):
+        # A kernel check stopped deep in a recursion unwinds it one C++ frame at a time before the step can end, which
+        # takes about as long as the recursion did: `decide +kernel` on a count by `Nat.rec` to 1,000,000, whose kernel
+        # check recurses once per number, was answered 0.7, 1.1 and 1.5 s past deadlines of 0.6, 1.0 and 1.4 s in the
+        # pool. In the tactic server that outlasted the second the server gives a step past its timeout, and the
+        # watchdog ended the server with status 124, and every state it held, although the step was stopping (M5 Max).
+        # A 4 GB thread stack (`LEAN_STACK_SIZE_KB`) lets the kernel recurse this deep, past the 1,500 ms timeout. That
+        # second now runs from the end of the kernel call (B412).
+        preamble = "noncomputable def cnt (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n"
+        for lanes in ("1", "2"):
+            with self.subTest(lanes=lanes), Server("--mode", "tactic", "--tactic-lanes", lanes,
+                                                   env={"LEAN_STACK_SIZE_KB": str(4 << 20)}) as p:
+                root = p.call(op="init", preamble=preamble, decl="theorem big : cnt 1200000 = 1200000 := by")
+                late = p.call(op="apply", state=root["state"], tactic="decide +kernel", timeout_ms=1500)
+                self.assertEqual((late["ok"], late.get("exit"), "1500 ms deadline" in late.get("error", "")),
+                                 (False, None, True), late)
+                many = p.call(op="apply_many", state=root["state"], tactics=["decide +kernel", "skip"], timeout_ms=1500)
+                self.assertEqual(([r["ok"] for r in many["results"]], many.get("exit")), ([False, True], None), many)
                 self.assertTrue(p.call(op="apply", state=root["state"], tactic="skip")["ok"])
 
     def test_a_step_that_never_stops_is_answered_before_the_server_exits(self):
@@ -2489,6 +5665,51 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertEqual(done.returncode, 124, done.stderr)
                 self.assertIn("[leaner] request stuck: tactic exceeded its 200 ms deadline", done.stderr)
 
+    def test_a_step_that_never_stops_is_answered_where_standard_error_has_no_reader(self):
+        # The watchdog wrote the reason to standard error before the answer, both in one `try`: where standard error had
+        # no reader, the first write failed, and the client got no answer, only the end of the server's output (B562).
+        preamble = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+        rows = [dict(id="init", op="init", preamble=preamble, decl="theorem t : spin 0 = true := by"),
+                dict(id="stuck", op="apply_many", state=0, tactics=["native_decide", "skip"], timeout_ms=200),
+                dict(id="after", op="apply", state=0, tactic="skip")]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            unread, err = os.pipe()
+            os.close(unread)
+            try:
+                done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "tactic", "--imports", "Lean",
+                                       "--tactic-lanes", "1", "--scratch", scratch],
+                                      input="".join(json.dumps(r) + "\n" for r in rows), text=True,
+                                      stdout=subprocess.PIPE, stderr=err, timeout=30,
+                                      env={**os.environ, "LEAN_NUM_THREADS": "2"})
+            except subprocess.TimeoutExpired:
+                self.fail("the server was still running after 30 s")
+            finally:
+                os.close(err)
+        answers = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual([a["id"] for a in answers], ["init", "stuck"], done.stdout)
+        self.assertEqual((answers[1]["ok"], answers[1].get("exit")), (False, 124), answers[1])
+        self.assertEqual(done.returncode, 124)
+
+    def test_a_step_that_never_stops_leaves_no_directory_behind(self):
+        # The server makes a directory of its own inside `--scratch` and removed it only at its end, which the watchdog
+        # of a step that does not stop never reaches: each such end left a directory there (B577).
+        preamble = "partial def spin (n : Nat) : Bool := spin (n + 1)"
+        init = dict(id="init", op="init", preamble=preamble, decl="theorem t : spin 0 = true := by")
+        after = dict(id="after", op="apply", state=0, tactic="skip")
+        for lanes, stuck in (("1", dict(id="stuck", op="apply", state=0, tactic="native_decide", timeout_ms=200)),
+                             ("2", dict(id="stuck", op="apply_many", state=0, tactics=["native_decide", "skip"],
+                                        timeout_ms=200))):
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                try:
+                    done = subprocess.run([LEAN, "-j2", "--turbo", "--mode", "tactic", "--imports", "Lean",
+                                           "--tactic-lanes", lanes, "--scratch", scratch],
+                                          input="".join(json.dumps(r) + "\n" for r in (init, stuck, after)), text=True,
+                                          capture_output=True, timeout=60, env={**os.environ, "LEAN_NUM_THREADS": "2"})
+                except subprocess.TimeoutExpired:
+                    self.fail(f"the server was still running after 60 s ({lanes} lanes)")
+                self.assertEqual(done.returncode, 124, (lanes, done.stdout, done.stderr))
+                self.assertEqual(os.listdir(scratch), [], (lanes, done.stderr))
+
     def test_reset_releases_what_the_server_keeps_for_the_states_it_drops(self):
         # A client may turn the checker's memos on with `synthInstance.sharedScope` in its preambles. The checker
         # releases them after each request; the server never did, and they held the contexts and environments of states
@@ -2500,7 +5721,7 @@ class SpeedFeatures(unittest.TestCase):
                     "theorem t4 (p q : Prop) (hp : p) (hq : q) : q ∧ p := by",
                     "theorem t5 (n : Nat) (h : n % 2 = 1) : n ≠ 0 := by"]
         tactics = ["simp", "omega", "decide", "simp_all", "constructor <;> assumption", "intro h; simp_all"]
-        with Server("--mode", "tactic") as p:
+        with Server("--mode", "tactic", env=ADDED_OPTIONS) as p:
             def rss():
                 ps = subprocess.run(["ps", "-o", "rss=", "-p", str(p.proc.pid)], capture_output=True, text=True)
                 return int(ps.stdout) / 1024
@@ -2697,6 +5918,33 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(p.call(op="apply", state=root["state"], tactic=quick, timeout_ms=5000)["proved"])
             ended = p.call(op="apply", state=root["state"], tactic="run_tac IO.sleep 300\ntrivial", timeout_ms=20)
             self.assertEqual((ended["ok"], "20 ms" in ended.get("error", "")), (False, True), ended)
+
+    def test_an_isolated_probe_is_not_mistaken_for_another_child_of_the_server(self):
+        # `--isolate-tactics` reaped as many children as it had forked probes, whichever they were: a process that a
+        # tactic replayed in the server had started, and not waited for, was counted as a probe, and the slowest probe
+        # was read before it had answered, `could not reap isolated tactic child` (B543). Here `sleep 0.3` ends among
+        # four probes of 200 to 1500 ms.
+        spawn = ('run_tac do\n  let _ ← IO.Process.spawn { cmd := "sleep", args := #["0.3"], stdin := .null, '
+                 'stdout := .null, stderr := .null }\n  pure ()')
+        with Server("--mode", "tactic", "--isolate-tactics") as p:
+            root = p.call(op="init", decl="theorem spawned : True := by")
+            state = p.call(op="apply", state=root["state"], tactic=spawn, timeout_ms=5000)
+            self.assertTrue(state["ok"], state)
+            many = p.call(op="apply_many", state=state["state"], timeout_ms=5000,
+                          tactics=[f"run_tac IO.sleep {ms}\ntrivial" for ms in (200, 400, 600, 1500)])
+            self.assertEqual([r["ok"] for r in many["results"]], [True] * 4, many)
+
+    def test_a_forked_check_is_not_mistaken_for_another_child_of_the_process(self):
+        # `--mode fork` waited for any child of the process before it read a request's verdict. With `--warm-contexts`
+        # the process elaborates the trusted headers itself, and a header's code that started a process and did not
+        # wait for it left a child that was taken for the first request's: that request was read before its child had
+        # answered, and each one after it before its own, every one `child produced no result` (B543).
+        spawn = ('#eval show IO Unit from do\n  let _ ← IO.Process.spawn { cmd := "sleep", args := #["0.3"], '
+                 'stdin := .null, stdout := .null, stderr := .null }\n  pure ()\n')
+        rows = [dict(id=f"r{i}", header=spawn, cmd=f"#eval IO.sleep {600 + i}\n\ntheorem t : True := trivial\n",
+                     statement="True", target="t") for i in range(3)]
+        got = batch(rows, "--mode", "fork", "--warm-contexts")
+        self.assertEqual([(r["id"], r["ok"]) for r in got], [("r0", True), ("r1", True), ("r2", True)], got)
 
     def test_an_isolated_step_is_replayed_within_its_budget(self):
         # A step its isolated child completes is replayed in the server, from the same state. Here the child
@@ -2934,6 +6182,42 @@ class SpeedFeatures(unittest.TestCase):
             stale = self.failed_batch("--imports", "Lean", "--mode", "pool", "--snapshot", parts)
             self.assertIn("changed since the snapshot was saved", stale)
 
+    def test_a_snapshot_that_cannot_be_written_says_why_and_leaves_no_files(self):
+        # Writing a snapshot image failed with "failed to write the image file" and no reason, whether the disk was full,
+        # the directory missing or a file-size limit reached, and left the snapshot the image is packed from (and its
+        # stamps) beside it. Under a file-size limit between the two (Init's snapshot is about 28 MB, its image about
+        # 410 MB), the snapshot is written and the image is not: the error must name the reason, and nothing may be
+        # left in the directory (B644).
+        import resource
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", "--save-snapshot", snap], input="", text=True, capture_output=True,
+                               timeout=120, env=dict(os.environ, LEAN_NUM_THREADS="2"), preexec_fn=limit)
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("failed to write the image file: File too large", p.stderr)
+            self.assertEqual(os.listdir(directory), [], p.stderr)
+            # Without the limit, the same directory takes the image.
+            self.assertEqual(batch([], "--imports", "Init", "--mode", "pool", "--save-snapshot", snap), [])
+            self.assertEqual(sorted(os.listdir(directory)), ["init.snap", "init.snap.deps"])
+
+    def test_a_snapshot_whose_stamps_cannot_be_written_leaves_no_image(self):
+        # The image is put in place before its stamps (`.deps`) are written. When they could not be (here a directory
+        # stands where they go), the save failed and left the image, a snapshot without its stamps (B678).
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            os.mkdir(snap + ".deps")
+            p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--jobs", "1",
+                                "--spares", "0", "--save-snapshot", snap], input="", text=True, capture_output=True,
+                               timeout=120, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(sorted(os.listdir(directory)), ["init.snap.deps"], p.stderr)
+
     def test_a_streaming_pool_ends_when_its_last_worker_is_gone(self):
         # With its input still open such a pool went on reading requests, and nothing answered them: a client
         # waited for ever. It ends instead, and a client that sees a pool end starts another.
@@ -2943,6 +6227,233 @@ class SpeedFeatures(unittest.TestCase):
                 got = server.call(cmd=dies + f" -- {i}", target="proof", statement="True")
                 self.assertIn("worker died", got["errors"][0], got)
             self.assertEqual(server.proc.wait(timeout=20), 1)
+
+    def test_a_streaming_pool_answers_every_line_it_read_once_its_last_worker_is_gone(self):
+        # Such a pool answers the requests it holds, while its reader goes on reading. It looked at its requests once
+        # and then at whether its input had ended: the lines it read and the end of the input it reached while those
+        # answers waited on the client got no answer, and the pool said nothing of them (B898). Here the client sends a
+        # thousand requests, the second of which ends the only worker (the first gives the reader the time to take them
+        # all), reads nothing until it has sent five more and closed its input, and then reads.
+        def row(i, cmd=None):
+            return dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"p{i}",
+                        cmd=(cmd or "") + f"theorem p{i} : ({i} : Nat) = {i} := rfl")
+        rows = [row(0, "#eval (IO.sleep 500 : IO Unit)\n\n"), row(1, "#eval (IO.Process.exit 1 : IO Unit)\n\n")]
+        rows += [row(i) for i in range(2, 1000)]
+        more = [row(i) for i in range(1000, 1005)]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream", "--jobs", "1",
+                                  "--spares", "0", "--window", "1", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err, gone = [], threading.Event()
+            def read_err():
+                for line in p.stderr:
+                    err.append(line)
+                    if "died with no spare left" in line:
+                        gone.set()
+            threading.Thread(target=read_err, daemon=True).start()
+            def write(rows):
+                p.stdin.write("".join(json.dumps(r) + "\n" for r in rows))
+                p.stdin.flush()
+            writer = threading.Thread(target=write, args=(rows,), daemon=True)
+            writer.start()
+            try:
+                self.assertTrue(gone.wait(60), "".join(err))
+                # The pool answers what it holds, and those answers fill the pipe the client does not read.
+                time.sleep(1)
+                writer.join(30)
+                write(more)
+                p.stdin.close()
+                time.sleep(1)
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            got = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows + more), "".join(err))
+            for r in got:
+                if r["id"] == "r0":
+                    self.assertTrue(r["ok"], r)
+                else:
+                    self.assertFalse(r["ok"], r)
+                    self.assertTrue(r.get("checked") is False or "worker died" in r["errors"][0], r)
+            self.assertNotIn("ends with its input still open", "".join(err))
+
+    def test_a_streaming_pool_answers_a_whole_batch_once_its_last_worker_is_gone(self):
+        # 20,000 requests sent at once, the first of which ends the only worker: the pool answered those its reader had
+        # taken by then, about 1,300 on a Mac, and ended saying its input was still open, the rest unanswered (B898):
+        # with the input closed, as `leaner serve` gets a file, and held open, as `ResidentChecker` holds it. The
+        # client writes the whole batch before it reads, as `ResidentChecker` does: the answers to the requests taken
+        # by then fill the pipe it does not read yet, so the pool cannot end while the client still writes, as it
+        # would, by design, once it had waited 0.1 s for a line from a client slowed by the machine's load (found by a
+        # review of the fixes).
+        rows = [dict(id="r0", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial")]
+        rows += [dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                      cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl") for i in range(1, 20000)]
+        text = "".join(json.dumps(r) + "\n" for r in rows)
+        for closed in (True, False):
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                      "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     env=dict(os.environ, LEAN_NUM_THREADS="2"))
+                errs = []
+                errors = threading.Thread(target=lambda: errs.extend(p.stderr), daemon=True)
+                errors.start()
+                try:
+                    try:
+                        p.stdin.write(text)
+                        p.stdin.flush()
+                        if closed:
+                            p.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    out = p.stdout.read()
+                    self.assertEqual(p.wait(timeout=60), 1, "".join(errs))
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    try:
+                        p.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                errors.join(10)
+                err = "".join(errs)
+                got = [json.loads(line) for line in out.splitlines()]
+                self.assertEqual(len(got), len(rows), (closed, err))
+                self.assertEqual({r["id"] for r in got}, {r["id"] for r in rows}, closed)
+                self.assertTrue(all(r["ok"] is False and (r.get("checked") is False or r["id"] == "r0") for r in got), closed)
+                self.assertEqual("ends with its input still open" in err, not closed, err)
+
+    def test_a_streaming_pool_answers_a_batch_it_takes_long_to_read_once_its_last_worker_is_gone(self):
+        # A client that writes a whole batch before it reads, as `ResidentChecker` does, and holds its input open: the
+        # pool's answers fill the pipe it does not read yet. Before B898 the pool answered what its reader had taken
+        # when its last worker went, and the rest of the batch got no answer. Here the first thousand lines, the first
+        # of which ends the only worker, are written at once, so that their answers fill the pipe, and the rest over
+        # about 3 s, in parts 20 ms apart; then the client reads.
+        rows = [dict(id="r0", statement="True", target="t0",
+                     cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t0 : True := trivial")]
+        rows += [dict(id=f"r{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                      cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl") for i in range(1, 9000)]
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                  "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+            try:
+                t0 = time.monotonic()
+                try:
+                    p.stdin.write("".join(json.dumps(r) + "\n" for r in rows[:1000]))
+                    p.stdin.flush()
+                    for k in range(1000, len(rows), 50):
+                        time.sleep(0.02)
+                        p.stdin.write("".join(json.dumps(r) + "\n" for r in rows[k:k + 50]))
+                        p.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                took = time.monotonic() - t0
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+            got = [json.loads(line) for line in out.splitlines()]
+            self.assertEqual(sorted(r["id"] for r in got), sorted(r["id"] for r in rows), "".join(err)[-2000:])
+            self.assertTrue(all(r["ok"] is False and (r.get("checked") is False or r["id"] == "r0") for r in got))
+            self.assertIn("ends with its input still open", "".join(err))
+            self.assertGreater(took, 2.5)
+
+    def test_a_streaming_pool_answers_each_line_once_once_its_last_worker_is_gone(self):
+        # Repeats of a checked proof, other requests and races of six alternatives, sent in one write after a request
+        # that ends the only worker, while the client reads: the pool takes many of them after its last worker is
+        # gone, and must give every line one answer, under its own id (B898). Before B898 the lines its reader took
+        # after that got no answer. The client then closes its input, so that the pool ends at its end, not once it
+        # has waited 0.1 s for a line from a client slowed by the machine's load (found by a review of the fixes).
+        ok = dict(statement="True", target="t", cmd="theorem t : True := trivial")
+        alternatives = ["theorem t : True := by\n" + "  skip\n" * j + "  trivial" for j in range(6)]
+        lines = [dict(id="ends", statement="True", target="t",
+                      cmd="#eval (IO.Process.exit 1 : IO Unit)\n\ntheorem t : True := trivial")]
+        for i in range(1, 15000):
+            if i % 3 == 0:
+                lines.append(dict(ok, id=f"again{i}"))
+            elif i % 3 == 1:
+                lines.append(dict(id=f"new{i}", statement=f"({i} : Nat) = {i}", target=f"t{i}",
+                                  cmd=f"theorem t{i} : ({i} : Nat) = {i} := rfl"))
+            else:
+                lines.append(dict(op="race", id=f"race{i}", statement="True", target="t", alternatives=alternatives))
+        with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                  "--jobs", "1", "--spares", "0", "--scratch", scratch], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=dict(os.environ, LEAN_NUM_THREADS="2"))
+            err = []
+            threading.Thread(target=lambda: err.extend(p.stderr), daemon=True).start()
+            def write():
+                try:
+                    p.stdin.write("".join(json.dumps(r) + "\n" for r in lines))
+                    p.stdin.flush()
+                    p.stdin.close()
+                except (BrokenPipeError, ValueError):
+                    pass
+            try:
+                p.stdin.write(json.dumps(dict(ok, id="first")) + "\n")
+                p.stdin.flush()
+                self.assertTrue(json.loads(p.stdout.readline())["ok"])
+                writer = threading.Thread(target=write, daemon=True)
+                writer.start()
+                out = p.stdout.read()
+                self.assertEqual(p.wait(timeout=60), 1, "".join(err)[-2000:])
+                writer.join(10)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                try:
+                    p.stdin.close()
+                except BrokenPipeError:
+                    pass
+            got = [json.loads(line) for line in out.splitlines()]
+            ids = [r["id"] for r in got]
+            self.assertEqual(sorted(ids), sorted(r["id"] for r in lines), "".join(err)[-2000:])
+            for r in got:
+                if r["id"].startswith("again") and r["ok"]:
+                    continue
+                self.assertFalse(r["ok"], r)
+                if r["id"] != "ends":
+                    self.assertIs(r.get("checked"), False, r)
+
+    def test_a_streaming_pool_whose_input_cannot_be_read_says_so(self):
+        # An input whose read fails, here one left non-blocking with no line ready, ended a streaming pool as if it had
+        # ended: silently, and with status 0, which says that the pool ran to the end of its input (found by a review
+        # of the fixes; before B898 the pool waited for ever). It answers the request it read, says that reading
+        # stopped at an error, and exits 1.
+        r, w = os.pipe()
+        try:
+            os.write(w, (json.dumps(dict(id="read", statement="True", target="t", cmd="theorem t : True := trivial"))
+                         + "\n").encode())
+            os.set_blocking(r, False)
+            with tempfile.TemporaryDirectory(prefix="leaner-speed-") as scratch:
+                p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Init", "--mode", "pool", "--stream",
+                                    "--jobs", "1", "--scratch", scratch], stdin=r, capture_output=True, text=True,
+                                   timeout=60, env=dict(os.environ, LEAN_NUM_THREADS="2"))
+        finally:
+            os.close(r)
+            os.close(w)
+        got = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([(v["id"], v["ok"]) for v in got], [("read", True)], p.stderr)
+        self.assertIn("reading the input stopped at an error", p.stderr)
+        self.assertEqual(p.returncode, 1, p.stderr)
 
     def test_candidates_reuse_header_and_tactic_prefix(self):
         statement = "∀ n : Nat, n + 0 = n"
@@ -3049,6 +6560,249 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({k: v["ok"] for k, v in got.items()}, want, flags)
             self.assertTrue(any("sharedScope" in e for e in got["opt"]["errors"]), got["opt"])
 
+    def test_a_search_that_read_an_answer_found_under_other_settings_is_not_shared(self):
+        """Lean's cache keys an answer without the settings it was found under: inside `set_option synthInstance.maxSize 1
+        in`, the search for `K Bool` leaves `Foo Nat` failed there, and a later search of the proof reads that failure,
+        nested, as Lean's does. What that search finds depends on what the run did before it, and a later request, which
+        Lean checks in a new run, must not get it, neither as an answer nor as the failure of a subgoal (B687)."""
+        common = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\n"
+                  "class Foo (α : Type) where out : Type\ninstance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n")
+        limited = ("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                   "      try have : K Bool := inferInstance\n    trivial\n")
+        cases = (
+            # After the failure, the search for `Neg Nat` finds `negLow`, and a new run's finds `negK`.
+            (common + "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                      "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩", "-(0 : Nat)"),
+            # After the failure, the search for `W` finds its subgoal `Neg Nat` failed, and a new run's does not.
+            (common + "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩\nclass W where val : Nat\n"
+                      "instance (priority := low) wLow : W := ⟨2⟩\ninstance wN [Neg Nat] : W := ⟨1⟩", "W.val"))
+        for header, term in cases:
+            rows = [dict(id="A", cmd=f"theorem proof : True := by\n{limited}  have h : {term} = 2 := rfl\n  trivial"),
+                    dict(id="B1", cmd=f"theorem proof : True := by\n  have h : {term} = 1 := rfl\n  trivial"),
+                    dict(id="B2", cmd=f"theorem proof : True := by\n  have h : {term} = 2 := rfl\n  trivial")]
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks all three, A first.
+            want = {"A": True, "B1": True, "B2": False}
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, (term, env))
+
+    def test_a_shared_answer_stands_for_a_search_only_where_it_poses_no_nested_problem(self):
+        """A search whose unification poses nested problems (synthPending) reads their answers in Lean's run cache and
+        leaves them there, keyed without the settings they were found under: an answer from the scope is no such
+        search. (i) A's search for `Neg Nat` reads the `Foo Nat` failure that its maxSize-1 part left, and finds
+        `negLow`, after B1 put `negK` in the scope. (ii) R's maxSize-1 search for `K Bool` reads the `Foo Nat`
+        answer that the search for `Neg Nat` before it left, after P put `negK` in the scope (B695)."""
+        header = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\n"
+                  "class Foo (α : Type) where out : Type\ninstance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n"
+                  "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                  "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩")
+        limited = ("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                   "      try have : K Bool := inferInstance\n    trivial\n")
+        neg = lambda v: f"  have h : -(0 : Nat) = {v} := rfl\n"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        cases = (
+            ([dict(id="B1", cmd=proof(neg(1))), dict(id="A1", cmd=proof(limited + neg(1))),
+              dict(id="A2", cmd=proof(limited + neg(2)))], {"B1": True, "A1": False, "A2": True}),
+            ([dict(id="P", cmd=proof(neg(1))),
+              dict(id="R", cmd=proof(neg(1) + "  set_option synthInstance.maxSize 1 in\n"
+                                              "  have : K Bool := inferInstance\n"))], {"P": True, "R": True}))
+        for rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks them in order.
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, env)
+
+    def test_a_failure_the_run_remembers_from_a_search_under_a_depth_limit_is_a_depth_read(self):
+        """A subgoal failure that the run remembers from a search that depended on its depth makes a search that takes it
+        depend on the depth too, as one from the scope does. L0 Bool's search poses O1 (depth 1), whose search poses O2
+        and then Neg Nat or Neg Bool (depth 2). At depth 2, `K Bool` fails (its `Foo Nat` would be at depth 3), and
+        the run remembers the failure from O2's search, which the search at depth 2 takes: it found `negLow` or no
+        instance there, and the scope kept that for depth 0, where Lean finds `negK` or `negBoolK` (B704)."""
+        nested = ("class Foo (α : Type) where out : Type\ninstance instFooNat : Foo Nat := ⟨Bool⟩\n"
+                  "class K (β : Type) : Prop\ninstance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n"
+                  "class O2 where out : Type\ninstance (priority := low) o2Low : O2 := ⟨Bool⟩\n"
+                  "instance o2K [K Bool] : O2 := ⟨Bool⟩\n"
+                  "class L1a (β : Type) : Prop\ninstance instL1a [inst : O2] : L1a (no_index (O2.out)) := ⟨⟩\n")
+        top = ("class L0 (β : Type) : Prop\ninstance instL0 [inst : O1] : L0 (no_index (O1.out)) := ⟨⟩\n")
+        # (i) Neg Nat at depth 2, posed by unification (`L1b 2`), and then at depth 0 in the same request or the next.
+        neg_nat = (nested + "instance (priority := low) negLow : Neg Nat := ⟨fun _ => 2⟩\n"
+                   "instance negK [K Bool] : Neg Nat := ⟨fun _ => 1⟩\nclass L1b (n : Nat) : Prop\n"
+                   "instance instL1b [inst : Neg Nat] : L1b (no_index (@Neg.neg Nat inst 0)) := ⟨⟩\n"
+                   "class O1 where out : Type\ninstance o1 [L1a Bool] [L1b 2] : O1 := ⟨Bool⟩\n" + top)
+        warm = "  have : L0 Bool := inferInstance\n"
+        neg = lambda v: f"  have h : -(0 : Nat) = {v} := rfl\n"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        # (ii) Neg Bool at depth 2, as a subgoal of O3's search, and then as a subgoal of W's at depth 0.
+        neg_bool = (nested + "instance negBoolK [K Bool] : Neg Bool := ⟨id⟩\n"
+                    "class O3 where out : Type\ninstance (priority := low) o3Low : O3 := ⟨Bool⟩\n"
+                    "instance o3N [Neg Bool] : O3 := ⟨Bool⟩\n"
+                    "class L1c (β : Type) : Prop\ninstance instL1c [inst : O3] : L1c (no_index (O3.out)) := ⟨⟩\n"
+                    "class O1 where out : Type\ninstance o1 [L1a Bool] [L1c Bool] : O1 := ⟨Bool⟩\n" + top +
+                    "class W where val : Nat\ninstance (priority := low) wLow : W := ⟨2⟩\n"
+                    "instance wN [Neg Bool] : W := ⟨1⟩")
+        w = lambda v: f"  have h : W.val = {v} := rfl\n"
+        cases = (
+            (neg_nat, [dict(id="A1", cmd=proof(warm + "  clear this\n" + neg(1)))], {"A1": True}),
+            (neg_nat, [dict(id="A2", cmd=proof(warm + "  clear this\n" + neg(2)))], {"A2": False}),
+            (neg_nat, [dict(id="A", cmd=proof(warm)), dict(id="B1", cmd=proof(neg(1))),
+                       dict(id="B2", cmd=proof(neg(2)))], {"A": True, "B1": True, "B2": False}),
+            (neg_bool, [dict(id="A", cmd=proof(warm)), dict(id="B1", cmd=proof(w(1))),
+                        dict(id="B2", cmd=proof(w(2)))], {"A": True, "B1": True, "B2": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks them in order.
+            for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+                got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+                self.assertEqual(got, want, env)
+
+    def test_a_comparison_that_posed_an_instance_problem_is_not_answered_from_the_shared_scope(self):
+        """A unification hint with an instance-implicit variable poses an instance problem, which Lean answers from its run
+        cache: under `synthInstance.maxSize 1`, or `maxSynthPendingDepth 2`, a search of the run left another answer for
+        `K` than a run of its own finds. A comparison that read it is not shared: Lean, in a new run, searches (B706)."""
+        hint = lambda c: (f"attribute [local semireducible] Nat.modCore in\nunif_hint hk [{c}] where\n"
+                          "  ⊢ Nat.modCore 7 3 =?= 1")
+        # K Bool holds through one nested problem; K Nat needs three, more than the default maxSynthPendingDepth.
+        once = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\nclass Foo (α : Type) where out : Type\n"
+                "instance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\nclass K (β : Type) : Prop\n"
+                "instance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n" + hint("K Bool"))
+        thrice = ("class C3 (α : Type) where out : Type\ninstance i3 : C3 Nat := ⟨Bool⟩\n"
+                  "class C2 (α : Type) where out : Type\ninstance i2 [inst : C3 Nat] : C2 (no_index (C3.out Nat)) := ⟨Unit⟩\n"
+                  "class C1 (α : Type) where out : Type\n"
+                  "instance i1 [inst : C2 Bool] : C1 (no_index (C2.out Bool)) := ⟨Nat⟩\n"
+                  "class K (β : Type) : Prop\ninstance iK [inst : C1 Unit] : K (no_index (C1.out Unit)) := ⟨⟩\n" +
+                  hint("K Nat"))
+        eq = lambda n: f"(List.map id (List.replicate {n} 0), Nat.modCore 7 3) = (List.replicate {n} 0, 1)"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        cases = (
+            (once, [dict(id="A", cmd=proof("  have : True := by\n    set_option synthInstance.maxSize 1 in\n"
+                                           "      try have : K Bool := inferInstance\n    trivial\n"
+                                           f"  try have h : {eq(160)} := rfl\n")),
+                    dict(id="B", cmd=proof(f"  have h : {eq(160)} := rfl\n"))], {"A": True, "B": True}),
+            (thrice, [dict(id="A", cmd=proof("  have : True := by\n    set_option maxSynthPendingDepth 2 in\n"
+                                             "      have : K Nat := inferInstance\n    trivial\n"
+                                             f"  have h : {eq(60)} := rfl\n")),
+                      # The comparison seen twice, the first time under other options: the second is answered.
+                      dict(id="B", cmd=proof(f"  try (have h0 : {eq(60)} := by set_option pp.all true in exact rfl)\n"
+                                             f"  have h : {eq(60)} := rfl\n"))], {"A": True, "B": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            # As Lean's verdicts on each request in a run of its own; one worker checks both, A first.
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            self.assertEqual(got, want)
+
+    def test_a_comparison_that_took_a_cached_result_of_one_that_posed_an_instance_problem_is_not_shared(self):
+        """A comparison that took, from Lean's permanent cache of comparisons, the result of one during which a
+        unification hint posed an instance problem read the problem's answer too, which Lean's run cache can hold from a
+        search under other settings (B687): it is not shared either (B711). `Nat.modCore 7 3 =?= 1`, which the hint
+        settles, is compared first, and then a tuple that ends with it. Across requests, in both directions, the
+        verdicts wanted being stock v4.35.0's on each request in a run of its own; and within one request, from a
+        local context where Lean's run cache has the answer to one where it has none."""
+        hint = lambda c: (f"attribute [local semireducible] Nat.modCore in\nunif_hint hk [{c}] where\n"
+                          "  ⊢ Nat.modCore 7 3 =?= 1")
+        # K Bool holds through one nested problem; K Nat needs three, more than the default maxSynthPendingDepth.
+        once = ("class Bar (α : Type) : Prop\ninstance : Bar Nat := ⟨⟩\nclass Foo (α : Type) where out : Type\n"
+                "instance instFooNat [Bar Nat] : Foo Nat := ⟨Bool⟩\nclass K (β : Type) : Prop\n"
+                "instance instK [inst : Foo Nat] : K (no_index (Foo.out Nat)) := ⟨⟩\n" + hint("K Bool") +
+                "\ndef g {β : Type} (a : Nat) (b : β) : β × Nat := (b, a)")
+        thrice = ("class C3 (α : Type) where out : Type\ninstance i3 : C3 Nat := ⟨Bool⟩\n"
+                  "class C2 (α : Type) where out : Type\ninstance i2 [inst : C3 Nat] : C2 (no_index (C3.out Nat)) := ⟨Unit⟩\n"
+                  "class C1 (α : Type) where out : Type\n"
+                  "instance i1 [inst : C2 Bool] : C1 (no_index (C2.out Bool)) := ⟨Nat⟩\n"
+                  "class K (β : Type) : Prop\ninstance iK [inst : C1 Unit] : K (no_index (C1.out Unit)) := ⟨⟩\n" +
+                  hint("K Nat"))
+        lists = ", ".join(f"List.map id (List.replicate 150 {i})" for i in range(4))
+        values = ", ".join(f"List.replicate 150 {i}" for i in range(4))
+        tuple = f"({lists}, Nat.modCore 7 3) = ({values}, 1)"
+        pair = f"(Nat.modCore 7 3, ({lists}, Nat.modCore 7 3)) = (1, ({values}, 1))"
+        app = f"g (Nat.modCore 7 3) ({lists}, Nat.modCore 7 3) = g 1 ({values}, 1)"
+        proof = lambda body: f"theorem proof : True := by\n{body}  trivial"
+        nested = lambda body, by: "".join(by + line + "\n" for line in body.splitlines())
+        depth2 = "have : True := by\n  set_option maxSynthPendingDepth 2 in\n    have : K Nat := inferInstance\n  trivial"
+        size1 = ("have : True := by\n  set_option synthInstance.maxSize 1 in\n    try have : K Bool := inferInstance\n"
+                 "  trivial")
+        cases = (
+            # K Nat found under maxSynthPendingDepth 2 by A, where the hint settles the comparison; B has none.
+            (thrice, [dict(id="A", cmd=proof(nested(depth2, "  ") + f"  have h : {pair} := rfl\n")),
+                      dict(id="B", cmd=proof("  have : True := by\n    have inst : Inhabited Nat := ⟨0⟩\n"
+                                             "    set_option maxSynthPendingDepth 2 in\n"
+                                             f"      have h0 : {pair} := rfl\n    trivial\n"
+                                             f"  have h2 : {tuple} := rfl\n"))], {"A": True, "B": False}),
+            # K Bool failed under synthInstance.maxSize 1 in A, where `g`'s arguments are compared first; B finds it.
+            (once, [dict(id="A", cmd=proof(nested(size1, "  ") + f"  try have h : {app} := rfl\n")),
+                    dict(id="B", cmd=proof("  have : True := by\n    have inst : Inhabited Nat := ⟨0⟩\n" +
+                                           nested(size1, "    ") + f"    try have h0 : {app} := rfl\n    trivial\n"
+                                           f"  have h2 : {tuple} := rfl\n"))], {"A": True, "B": True}),
+            # One request: Lean's run cache has K Nat under the local instance `inst1`, and none under `inst2`.
+            (thrice, [dict(id="one", cmd=proof("  have : True := by\n    have inst1 : Inhabited Nat := ⟨0⟩\n" +
+                                               nested(depth2, "    ") + f"    have h : {pair} := rfl\n    trivial\n"
+                                               "  have : True := by\n    have inst2 : Inhabited Nat := ⟨0⟩\n"
+                                               f"    have h2 : {tuple} := rfl\n    trivial\n"))], {"one": False}))
+        for header, rows, want in cases:
+            rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+            self.assertEqual(got, want)
+
+    def test_the_control_mode_does_not_take_a_problems_own_failure_for_a_subgoals(self):
+        """With LEANER_DISABLE_SHARED_OUTCOMES, the control that keeps subgoals' failures in the scope's answers, the
+        failure of a problem posed on its own does not answer the same problem as a subgoal. Posed on its own,
+        `HAdd Unit Unit Bool` takes the first instance for `HAdd Unit Unit ?γ`, `addUN`, and fails where its output
+        parameter does not unify; as a subgoal of `wH`, it finds `addUB` (B689)."""
+        header = ("instance (priority := high) addUN : HAdd Unit Unit Nat := ⟨fun _ _ => 0⟩\n"
+                  "instance addUB : HAdd Unit Unit Bool := ⟨fun _ _ => true⟩\nclass W where val : Nat\n"
+                  "instance (priority := low) wLow : W := ⟨2⟩\ninstance wH [HAdd Unit Unit Bool] : W := ⟨1⟩")
+        rows = [dict(id="A", cmd="theorem proof : True := by\n  have : True := by\n"
+                                 "    try have : HAdd Unit Unit Bool := inferInstance\n    trivial\n  trivial"),
+                dict(id="B1", cmd="theorem proof : True := by\n  have h : W.val = 1 := rfl\n  trivial"),
+                dict(id="B2", cmd="theorem proof : True := by\n  have h : W.val = 2 := rfl\n  trivial")]
+        rows = [dict(r, target="proof", statement="True", header=header) for r in rows]
+        # As Lean's verdicts on each request in a run of its own; one worker checks all three, A first.
+        want = {"A": True, "B1": True, "B2": False}
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+            self.assertEqual(got, want, env)
+
+    def test_a_comparison_that_logged_a_warning_is_not_answered_from_the_shared_scope(self):
+        """A comparison is answered from the shared scope only where its check did nothing but answer. `checkExponent`
+        warns at every sight of `2 ^ 300` that a check reduces, and Lean's second sight warns again after `try … fail`
+        undid the first sight's warning; an answer that the first sight shared dropped it (B691)."""
+        left = "id (id (id (id (2 ^ 300 + 0, List.replicate 40 0))))"
+        right = "id (id (id (id (2 ^ 300, List.map id (List.replicate 40 0)))))"
+        body = (f"theorem proof : True := by\n  try (have h1 : {left} = {right} := rfl\n       fail)\n"
+                f"  have h2 : {left} = {right} := rfl\n  trivial")
+        warning = ("warning: exponent 300 exceeds the threshold 256, exponentiation operation was not evaluated, "
+                   "use `set_option exponentiation.threshold <num>` to set a new threshold")
+        rows = [dict(id="as_error", cmd="set_option warningAsError true in\n" + body),
+                dict(id="no_message", cmd="#guard_msgs in\n" + body),
+                dict(id="the_warning", cmd=f"/--\n{warning}\n-/\n#guard_msgs in\n" + body)]
+        rows = [dict(r, target="proof", statement="True") for r in rows]
+        # Lean's verdicts: the second sight warns.
+        want = {"as_error": False, "no_message": False, "the_warning": True}
+        got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0")}
+        self.assertEqual(got, want)
+
+    def test_an_instance_search_that_logged_a_warning_is_not_answered_from_the_shared_scope(self):
+        """A search that logged a message, such as `checkExponent`'s warning when unification meets `2 ^ 3000`, is not
+        kept in the scope: a run that the scope answers logs nothing, where Lean, in a new run, searches and logs the
+        warning again (B694)."""
+        goal = "NeZero ((2 : Nat) ^ 3000 * 1)"
+        proof = f"theorem proof : True := by\n  have h : {goal} := inferInstance\n  trivial"
+        warning = ("exponent 3000 exceeds the threshold 256, exponentiation operation was not evaluated, use "
+                   "`set_option exponentiation.threshold <num>` to set a new threshold")
+        rows = [dict(id="warm", cmd=proof),
+                dict(id="as_error", cmd="set_option warningAsError true in\n" + proof),
+                dict(id="the_warning", cmd=f"/--\nwarning: {warning}\n-/\n#guard_msgs in\n" + proof),
+                dict(id="no_message", cmd="#guard_msgs in\n" + proof)]
+        rows = [dict(r, target="proof", statement="True") for r in rows]
+        # As Lean's verdicts on each request in a run of its own; one worker checks all four, `warm` first.
+        want = {"warm": True, "as_error": False, "the_warning": True, "no_message": False}
+        for env in (None, {"LEANER_DISABLE_SHARED_OUTCOMES": "1"}):
+            got = {r["id"]: r["ok"] for r in batch(rows, "--mode", "pool", "--jobs", "1", "--spares", "0", env=env)}
+            self.assertEqual(got, want, env)
+
     def test_a_streaming_pool_lets_go_of_the_requests_it_has_answered(self):
         # The pool kept every streamed request for its life, as the line it came in and as the fields read
         # from it: a megabyte sent stayed as two. These repeat one large request, whose verdict is kept once.
@@ -3064,6 +6818,50 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertTrue(server.call(cmd=large, target="proof", statement="True")["ok"])
             grown = megabytes(server) - before
         self.assertLess(grown, 80, f"{grown} MiB more after 120 MB of requests")
+
+    def test_a_streaming_pool_keeps_nothing_of_the_requests_and_races_it_has_answered(self):
+        # The pool kept, for every request it was ever sent, its id and its index among the answered, and for every
+        # race its group, with its alternatives' verdicts, and the cancellations of its alternatives: a stream grew
+        # for its life, by about 250 bytes a request with an id of its own and 3 KB a race (B558). These repeat one
+        # request and two races under new ids, so that the verdicts the stream keeps for repeats do not grow: one race
+        # passes only with `sorry`, the other is won, and its other alternative cancelled or already answered.
+        bad, good = "theorem t : True := by exact False.elim", "theorem t : True := trivial"
+
+        def megabytes(server):
+            listed = subprocess.run(["ps", "-o", "rss=", "-p", str(server.proc.pid)], text=True, capture_output=True)
+            return int(listed.stdout) / 1024
+
+        def stream(server, rows):
+            answers = []
+            for start in range(0, len(rows), 100):
+                chunk = rows[start:start + 100]
+                server.proc.stdin.write("".join(json.dumps(r) + "\n" for r in chunk))
+                server.proc.stdin.flush()
+                answers += [server.receive() for _ in chunk]
+            return answers
+
+        def requests(first, count):
+            return [dict(id=f"r{i}", cmd=good, target="t", statement="True") for i in range(first, first + count)]
+
+        def races(first, count):
+            return [dict(id=f"race{i}", op="race", target="t", statement="True",
+                         alternatives=[bad, "theorem t : True := sorry"] if i % 2 else [bad, good])
+                    for i in range(first, first + count)]
+
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            self.assertTrue(all(a["ok"] for a in stream(server, requests(0, 20000))))
+            before = megabytes(server)
+            self.assertTrue(all(a["ok"] for a in stream(server, requests(20000, 100000))))
+            requests_grown = megabytes(server) - before
+            answers = stream(server, races(0, 2000))
+            before = megabytes(server)
+            answers += stream(server, races(2000, 10000))
+            races_grown = megabytes(server) - before
+        # Odd races pass only with `sorry`; even ones are won.
+        self.assertEqual({(int(a["id"][4:]) % 2, a["ok"], a["used_sorry"]) for a in answers},
+                         {(1, True, True), (0, True, False)})
+        self.assertTrue(requests_grown < 8 and races_grown < 8,
+                        f"{requests_grown:.1f} MiB more after 100,000 requests, {races_grown:.1f} MiB after 10,000 races")
 
     def test_single_threaded_workers_run_tasks_inline(self):
         """Forked workers run single-threaded: tasks and promises resolve inline, verdicts unchanged."""
@@ -3169,6 +6967,23 @@ class SpeedFeatures(unittest.TestCase):
             self.assertEqual({(r["ok"], tuple(r["decls"]), r["ms"]) for r in got.values()},
                              {(True, ("proof",), got["s1"]["ms"])}, got)
 
+    def test_a_streamed_repeat_with_a_shorter_deadline_is_checked_on_its_own(self):
+        # A stream answers a repeat of an answered request with that verdict, by content. The content left out the
+        # request's own `deadline_ms`, by which a batch's repeats are told apart: a repeat with a deadline that the first
+        # check's time was past got that verdict, `ok` in that time (B553). Checked on its own it may reuse the first
+        # check's elaboration (`--candidate-snapshots`) and pass in time, or be stopped; it is not answered `ok` in more
+        # time than its deadline allows. A repeat without a deadline still gets the earlier verdict.
+        slow = "theorem proof : True := by\n  run_tac (IO.sleep 500 : IO Unit)\n  trivial"
+        with Server("--mode", "pool", "--stream", "--spares", "0") as server:
+            answers = {}
+            for row in (request("free", slow), request("tight", slow, deadline_ms=50), request("again", slow)):
+                server.send(row)
+                answers[row["id"]] = server.receive()
+        free, tight, again = answers["free"], answers["tight"], answers["again"]
+        self.assertTrue(free["ok"] and free["ms"] >= 500, answers)
+        self.assertTrue(tight.get("timeout") or (tight["ok"] and tight["ms"] < 500), answers)
+        self.assertEqual((again["ok"], again["ms"]), (True, free["ms"]), answers)
+
     def test_verdict_says_when_an_axiom_was_declared(self):
         rows = [request("declared", "axiom assumed : True\ntheorem proof : True := assumed"),
                 request("header", header="axiom assumed : True"),
@@ -3224,6 +7039,41 @@ class SpeedFeatures(unittest.TestCase):
                 self.assertFalse(got[i]["ok"], got)
                 self.assertIn("unsafe declaration 'lcProof'", got[i]["errors"][0], got)
 
+    def test_shared_reductions_serve_only_environments_with_the_same_imports(self):
+        """A tactic of the header's imports other modules, where `c` is 2, proves `c = 2` there and frees them. With the
+        kernel's shared reductions (`--shared-reductions`, off by default) its terms stayed in the caches of the
+        worker: the next check read freed memory, and the worker died or refused `c = 1` (B845)."""
+        header = ("open Lean Elab Tactic Meta in\nunsafe def elsewhereImpl : TacticM Unit := do\n"
+                  "  withImportModules #[{module := `Init}, {module := `ReductionsB}] {} fun env => do\n"
+                  "    let p := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkConst `c) (mkNatLit 2)\n"
+                  "    let d := mkApp2 (mkConst ``Decidable.decide) p\n"
+                  "      (mkApp2 (mkConst ``instDecidableEqNat) (mkConst `c) (mkNatLit 2))\n"
+                  "    let type := mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) d (mkConst ``Bool.true)\n"
+                  "    let value := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.true)\n"
+                  "    let decl := .thmDecl { name := `there, levelParams := [], type, value }\n"
+                  "    if let .error _ := env.addDeclCore 0 1000 decl none then throw <| IO.userError \"not added\"\n"
+                  "open Lean Elab Tactic in\n@[implemented_by elsewhereImpl] opaque elsewhere : TacticM Unit\n"
+                  "elab \"elsewhere\" : tactic => elsewhere\n")
+        rows = [dict(id=i, header=header, target="proof", statement=statement,
+                     cmd=f"theorem proof : {statement} := by\n{proof}\n")
+                for i, statement, proof in (("uses it", "True", "  elsewhere\n  trivial"),
+                                            ("false", "c = 2", "  decide +kernel"),
+                                            ("true", "c = 1", "  decide +kernel"))]
+        with tempfile.TemporaryDirectory(prefix="leaner-reductions-") as directory:
+            env = {"LEAN_PATH": directory}
+            for module, text in (("ReductionsA", "def c : Nat := 1\n"), ("ReductionsB", "def c : Nat := 2\n"),
+                                 ("ReductionsL", "import Lean\nimport ReductionsA\n")):
+                Path(directory, f"{module}.lean").write_text(text)
+                built = subprocess.run([LEAN, "-o", f"{module}.olean", f"{module}.lean"], cwd=directory, text=True,
+                                       capture_output=True, env=dict(os.environ, **env))
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            for flags in ((), ("--shared-reductions",)):
+                got = batch(rows, "--mode", "pool", "--jobs", "1", "--imports", "ReductionsL", *flags, env=env)
+                for row in got:
+                    with self.subTest(flags=flags, row=row["id"]):
+                        self.assertIs(row["ok"], row["id"] != "false", row)
+                        self.assertNotIn("worker died", str(row["errors"]), row)
+
     def test_prebuild_search_indexes(self):
         search = dict(id="search", target="proof", statement="∀ n : Nat, 0 < n.succ",
                       cmd="theorem proof (n : Nat) : 0 < n.succ := by exact?")
@@ -3258,13 +7108,16 @@ class SpeedFeatures(unittest.TestCase):
     def test_block_helpers_share_every_proof_and_leave_no_files(self):
         # Three tactic proofs in one candidate. The helpers forked in the first share the blocks of the others
         # too: they used to prove every one of them again, beside a worker that proved them alone. And nothing
-        # of theirs, or of a process that died before, stays in the scratch directory when the request ends.
+        # of theirs stays when the request ends, nor anything of the process once it ends.
         blocks = "".join(f"  have h{i} : True := by\n    run_tac (IO.sleep 200 : IO Unit)\n    trivial\n" for i in range(6))
         cmd = "".join(f"theorem {name} : True := by\n{blocks}  trivial\n" for name in ("first", "second", "proof"))
         env = dict(os.environ, LEAN_NUM_THREADS="2", LEANER_BLOCK_FORK_AFTER_MS="0", LEANER_BLOCK_MIN="1",
                    LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
         for mode in ("fork", "pool"):
             with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch:
+                # Where the processes kept the helpers' files before B545, `--scratch`'s own `blocks`, what one that
+                # died left would have been taken for a block's report; each process now keeps them in a directory
+                # of its own, made new inside `--scratch`, so it reads none of another's and leaves this one alone.
                 os.mkdir(os.path.join(scratch, "blocks"))
                 Path(scratch, "blocks", "pb-1-1-0.bin").write_text("left by a process that died")
                 p = subprocess.run([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", mode,
@@ -3279,7 +7132,124 @@ class SpeedFeatures(unittest.TestCase):
                     self.assertEqual(len(joins), 3, (mode, joins))
                     self.assertFalse(joins[0].startswith("0 "), (mode, joins))
                     self.assertTrue(any(not j.startswith("0 ") for j in joins[1:]), (mode, joins))
-                self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), [], mode)
+                    # A helper's report is for the statement of the block the parent left it (B605).
+                    self.assertNotIn("made for another statement", p.stderr, mode)
+                self.assertEqual(os.listdir(scratch), ["blocks"], mode)
+                self.assertEqual(os.listdir(os.path.join(scratch, "blocks")), ["pb-1-1-0.bin"], mode)
+        # The helpers' files are gone as soon as the request is answered, before the process ends with its directory:
+        # read here while a streaming pool waits for its next request. Standard error goes to a file, as in the other
+        # tests that trace the helpers: a pipe read only after the answer, with room for less than their trace, kept a
+        # helper waiting on its write, its parent on the helper, and the test on the answer (B567).
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch, tempfile.TemporaryFile("w+t") as log:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
+                                  "--stream", "--block-helpers", "3", "--scratch", scratch], env=env, text=True,
+                                 bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+            try:
+                p.stdin.write(json.dumps(request(cmd=cmd)) + "\n")
+                p.stdin.flush()
+                ready, _, _ = select.select([p.stdout], [], [], 60)
+                self.assertTrue(ready, "the pool's answer deadline")
+                answer = json.loads(p.stdout.readline())
+                own = os.listdir(scratch)
+                left = sorted(os.listdir(os.path.join(scratch, own[0], "blocks"))) if len(own) == 1 else None
+                p.stdin.close()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+            log.seek(0)
+            err = log.read()
+            self.assertTrue(answer["ok"], (answer, err[-2000:]))
+            self.assertEqual(len(own), 1, own)
+            self.assertEqual(left, [], err[-2000:])
+            self.assertEqual(os.listdir(scratch), [])
+
+    def test_a_report_a_worker_left_settles_no_block_of_a_later_worker(self):
+        # A worker the pool ends (here at its time limit) leaves the reports its helpers wrote, named by its pid, the
+        # session and the block. A later worker given the same pid, which numbers its sessions from 1 again, took such
+        # a report for its own block of that number and statement: the block's own tactic, which `lean` rejects, was
+        # never run, and the proof was accepted (B624). A pid cannot be made to come round again here, so the reports
+        # the ended worker left are put under the name of the spare that takes its place, as a reused pid names them.
+        def blocks(last, at=5):
+            slow = "    run_tac (IO.sleep 300 : IO Unit)\n    trivial\n"
+            return "".join(f"  have h{i} : True := by\n" + (last if i == at else slow) for i in range(6))
+        ended = "".join(f"theorem t{k} : True := by\n" + blocks("    trivial\n") + "  trivial\n" for k in range(2))
+        ended += "theorem proof : True := by\n" + blocks("    trivial\n") + "  run_tac (IO.sleep 30000 : IO Unit)\n  trivial\n"
+        env = dict(os.environ, LEAN_NUM_THREADS="2", LEANER_BLOCK_FORK_AFTER_MS="200", LEANER_BLOCK_MIN="1",
+                   LEANER_BLOCK_MEAN_MS="0", LEANER_PB_TRACE="1")
+        # The time limit ends the worker in the last theorem's sleep, its helpers' reports written about 2-3 s into
+        # the request on a quiet machine: 8 s leaves room under load (B747).
+        with tempfile.TemporaryDirectory(prefix="leaner-blocks-") as scratch, tempfile.TemporaryFile("w+t") as log:
+            p = subprocess.Popen([LEAN, "-j2", "--turbo", "--imports", "Lean", "--jobs", "1", "--mode", "pool",
+                                  "--stream", "--block-helpers", "3", "--timeout", "8", "--scratch", scratch], env=env,
+                                 text=True, bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+            try:
+                # The worker and the spare that takes its place, both forked before any request.
+                deadline = time.monotonic() + 60
+                while len(descendants(p.pid)) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                before = set(descendants(p.pid))
+                self.assertGreaterEqual(len(before), 2, before)
+                p.stdin.write(json.dumps(request("ended", ended)) + "\n")
+                p.stdin.flush()
+                # The reports of the blocks numbered 1 to 5, kept as they are written: the pool may remove its files
+                # later.
+                left, end = {}, time.monotonic() + 60
+                while not select.select([p.stdout], [], [], 0.05)[0]:
+                    self.assertLess(time.monotonic(), end, "the pool's answer deadline")
+                    for own in os.listdir(scratch):
+                        folder = os.path.join(scratch, own, "blocks")
+                        for name in (os.listdir(folder) if os.path.isdir(folder) else []):
+                            if (name.startswith("pb-") and name.endswith(".bin") and name not in left
+                                    and name[:-4].rsplit("-", 1)[1] in {"1", "2", "3", "4", "5"}):
+                                try:
+                                    left[name] = (folder, Path(folder, name).read_bytes())
+                                except FileNotFoundError:
+                                    pass
+                answer = json.loads(p.stdout.readline())
+                self.assertFalse(answer["ok"], answer)
+                self.assertTrue(left, "no helper reported a block after the first before the worker was ended")
+                # Each process proves the blocks it reaches first, the worker too, so the worker may have proved block 5
+                # itself and left no report of it (B747): the block taken is the last one a helper reported, 5 where
+                # one did, and the later request's failing block is that one.
+                at = max(int(name[:-4].rsplit("-", 1)[1]) for name in left)
+                # The block that `lean` rejects, still running in its helper when the worker joins the session.
+                later = ("theorem proof : True := by\n"
+                         + blocks("    run_tac (IO.sleep 2000 : IO Unit)\n    fail \"B624\"\n", at) + "  trivial\n")
+                # `pb-PID-…-S-J.bin`: put under each other process's pid, for every session of the next worker.
+                planted = 0
+                for name, (folder, data) in left.items():
+                    if not name.endswith(f"-{at}.bin"):
+                        continue
+                    head, _, _ = name.rsplit("-", 2)
+                    pid = int(head.split("-")[1])
+                    self.assertIn(pid, before, (name, before))
+                    for other in before - {pid}:
+                        for session in range(1, 9):
+                            again = head.replace(f"pb-{pid}", f"pb-{other}", 1) + f"-{session}-{at}.bin"
+                            Path(folder, again).write_bytes(data)
+                            planted += 1
+                answers = []
+                for k in range(3):
+                    p.stdin.write(json.dumps(request(f"later{k}", later)) + "\n")
+                    p.stdin.flush()
+                    self.assertTrue(select.select([p.stdout], [], [], 60)[0], "the pool's answer deadline")
+                    answers.append(json.loads(p.stdout.readline()))
+                p.stdin.close()
+                p.wait(timeout=60)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                p.stdout.close()
+            log.seek(0)
+            err = log.read()
+        self.assertTrue(planted, left)
+        for a in answers:
+            self.assertFalse(a["ok"], (a, err[-3000:]))
+            self.assertTrue(any("B624" in e for e in a["errors"]), (a, err[-3000:]))
 
     def test_parallel_blocks_keep_verdicts(self):
         """Blocks proved by helper processes change no verdict, axiom set or message: proofs whose blocks
@@ -3365,6 +7335,594 @@ class SpeedFeatures(unittest.TestCase):
             server.log.seek(0)
             self.assertNotIn("forked helper", server.log.read())
             self.assertEqual(descendants(server.proc.pid), [])
+
+    def test_try_tries_the_suggestions_of_a_tactic_registered_for_it_as_in_lean(self):
+        # `try?` runs each tactic that `register_try?_tactic` registered and also tries the "Try this" suggestions it
+        # reads from the info trees, which a checked run does not keep: it found none, and refused a proof that only
+        # such a suggestion closes, which `lean` accepts (B916). The tactic here suggests `rfl` and leaves the goal, and
+        # `debug.tactic.try.onlyUserSuggestions` leaves `try?` nothing else to try. A text that names `try?` has info
+        # trees from its first command, as each command has them in `lean`: code of its own that turns them off around
+        # `try?` leaves it no suggestion, and the proof is refused, as `lean` refuses it, where turning them on for
+        # `try?` alone accepted it (B924). So in the tactic server, for a step that names it.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n')
+        noinfo = 'open Lean Elab Tactic in\nelab "noinfo " t:tactic : tactic => withEnableInfoTree false (evalTactic t)\n\n'
+        cmd = "set_option debug.tactic.try.onlyUserSuggestions true in\ntheorem proof : 2 + 2 = 4 := by\n  {}try?"
+        rows = [dict(id="header", target="proof", statement="2 + 2 = 4", header=header, cmd=cmd.format("")),
+                dict(id="text", target="proof", statement="2 + 2 = 4", cmd=header + "\n" + cmd.format("")),
+                dict(id="turned off", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd=noinfo + cmd.format("noinfo "))]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                for name in ("header", "text"):
+                    self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+                off = verdicts["turned off"]
+                self.assertFalse(off["ok"], off)
+                self.assertIn("Tactic `try?` failed", off["errors"][0])
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : 2 + 2 = 4 := by", preamble=header)
+            step = p.call(op="apply", state=root["state"],
+                          tactic="set_option debug.tactic.try.onlyUserSuggestions true in try?")
+            self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
+
+    def test_info_trees_runs_as_in_lean(self):
+        # `#info_trees` refuses to run without info trees, which a checked run does not keep: the command it was given
+        # was never elaborated, and its theorem never declared, where `lean` accepts it (B925). A text that names it has
+        # them.
+        rows = [dict(id="info trees", target="t", statement="1 = 1", cmd="#info_trees in\ntheorem t : 1 = 1 := rfl")]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                for v in batch(rows, "--mode", "pool", *flags):
+                    self.assertTrue(v["ok"], (v["id"], v["errors"]))
+
+    def test_code_that_runs_leans_frontend_finds_the_info_trees_it_reports_as_in_lean(self):
+        # Lean's frontend reports the info trees of what it elaborates in its snapshots' field `infoTree?`, a name that
+        # none of those the checker looked for matched (`InfoTree` has a capital): a text that runs the frontend from
+        # its own state, as `Language.Lean.processCommands` does, found no tactic in the tree it reported and was
+        # refused, where `lean` accepts it, and one that expects none was accepted, where `lean` refuses it (B986).
+        run = ('open Lean Elab Command in\nrun_cmd do\n'
+               '  let inputCtx := Parser.mkInputContext "theorem x : True := by trivial\\n" "<sub>"\n'
+               '  let snap := (← Language.Lean.processCommands inputCtx {} (← get)).get\n'
+               '  match snap.elabSnap.infoTreeSnap.get.infoTree? with\n'
+               '  | none => throwError "no tree"\n'
+               '  | some tree =>\n'
+               '    let n := tree.foldInfo (fun _ i n => if i matches .ofTacticInfo _ then n + 1 else n) 0\n'
+               '    CHECK\n\ntheorem t : True := trivial')
+        rows = [dict(id="a tactic", target="t", statement="True",
+                     cmd=run.replace("CHECK", 'if n == 0 then throwError "no tactic in the tree"')),
+                dict(id="none", target="t", statement="True",
+                     cmd=run.replace("CHECK", 'if n != 0 then throwError "a tactic in the tree"'))]
+        for flags in ([], ["--mt-workers"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertTrue(verdicts["a tactic"]["ok"], verdicts["a tactic"])
+                self.assertFalse(verdicts["none"]["ok"], verdicts["none"])
+                self.assertIn("a tactic in the tree", verdicts["none"]["errors"][0], verdicts["none"])
+
+    def test_a_text_that_hides_what_reads_info_trees_from_a_scan_of_its_tokens_has_them(self):
+        # Whether a text keeps info trees was decided by a scan of its tokens outside comments, which takes `/-` in the
+        # name `«/-»` for the start of a comment that hides the rest of the text: `try?` then found no suggestion, and a
+        # proof that only one closes was refused, and one that `fail_if_success` expects to fail accepted, the
+        # reverse of `lean` (B931). Any occurrence of the name counts.
+        header = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                  '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                  'register_try?_tactic suggest_rfl\n')
+        hide = "def «/-» : Nat := 0\n" + header + "\nset_option debug.tactic.try.onlyUserSuggestions true in\n"
+        rows = [dict(id="hidden", target="proof", statement="2 + 2 = 4",
+                     cmd=hide + "theorem proof : 2 + 2 = 4 := by\n  try?"),
+                dict(id="guarded", target="proof", statement="2 + 2 = 4",
+                     cmd=hide + "theorem proof : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl")]
+        for flags in ([], ["--stop-at-first-error"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertTrue(verdicts["hidden"]["ok"], verdicts["hidden"])
+                self.assertFalse(verdicts["guarded"]["ok"], verdicts["guarded"])
+                self.assertIn("fail_if_success", verdicts["guarded"]["errors"][0], verdicts["guarded"])
+
+    def test_a_candidate_that_reads_info_trees_reuses_no_snapshot_made_without_them(self):
+        # A candidate that names what reads info trees has them where the others of its statement do not, and so makes
+        # its snapshots in a store of its own: restored, a snapshot of theirs (`skip`, which both begin with) would end
+        # without them, and the candidate, which checks that it has them as `lean` gives them, would be refused (B916).
+        reads = ("theorem proof : True := by\n  skip\n  run_tac do\n"
+                 "    unless (← Lean.Elab.getInfoState).enabled do throwError \"no info trees\"\n  trivial")
+        rows = [dict(id="first", target="proof", statement="True", cmd="theorem proof : True := by\n  skip\n  trivial"),
+                dict(id="reads", target="proof", statement="True", cmd=reads)]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for name in ("first", "reads"):
+            self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+
+    def test_a_header_lends_the_steps_it_made_with_info_trees_to_none_that_has_none(self):
+        # With `--header-prefixes`, a header resumes from the steps of a cached one that it begins as; the steps of a
+        # header that names what reads info trees have them, and a header that names nothing went on with them, its
+        # candidates too, where alone it had none: a candidate's verdict depended on the header checked before it
+        # (B932). Here the candidate reads the trees through a name it builds, which no text test sees, so it is judged
+        # otherwise than by `lean` (docs/checking.md): the same way after `reads` as alone.
+        flags = ("--mode", "pool", "--jobs", "1", "--header-cache", "8", "--header-prefixes", "8")
+        probe = ('open Lean Elab Command in\nrun_cmd do\n'
+                 '  let text := "run_cmd do if (← Lean.Elab.getInfo" ++ "State).enabled then throwError \\"on\\""\n'
+                 '  elabCommand (← ofExcept (Parser.runParserCategory (← getEnv) `command text))\n'
+                 'theorem q : True := trivial')
+        reads = dict(id="reads", target="p", statement="True", cmd="theorem p : True := trivial",
+                     header="def a : Nat := 1\ntheorem helper (hint : True) : True := hint")
+        other = dict(id="other", target="q", statement="True", cmd=probe, header="def a : Nat := 1\ndef b : Nat := 2")
+        after = {v["id"]: v for v in batch([reads, other], *flags)}
+        alone = {v["id"]: v for v in batch([other], *flags)}
+        self.assertTrue(after["reads"]["ok"], after["reads"])
+        self.assertEqual(after["other"]["ok"], alone["other"]["ok"], (after["other"], alone["other"]))
+
+    def test_a_header_borrows_no_step_made_without_info_trees(self):
+        # The mirror of the test before: a header that names what reads info trees resumes from no step of a cached
+        # header that names nothing, made without them, and so goes on with them, its candidates too, as alone (B932).
+        # Here the candidate reads them through a name it builds, as `lean` gives them: on.
+        flags = ("--mode", "pool", "--jobs", "1", "--header-cache", "8", "--header-prefixes", "8")
+        probe = ('open Lean Elab Command in\nrun_cmd do\n'
+                 '  let text := "run_cmd do if !(← Lean.Elab.getInfo" ++ "State).enabled then throwError \\"off\\""\n'
+                 '  elabCommand (← ofExcept (Parser.runParserCategory (← getEnv) `command text))\n'
+                 'theorem p : True := trivial')
+        other = dict(id="other", target="q", statement="True", cmd="theorem q : True := trivial",
+                     header="def a : Nat := 1\ndef b : Nat := 2")
+        reads = dict(id="reads", target="p", statement="True", cmd=probe,
+                     header="def a : Nat := 1\ntheorem helper (hint : True) : True := hint")
+        after = {v["id"]: v for v in batch([other, reads], *flags)}
+        self.assertTrue(after["other"]["ok"], after["other"])
+        self.assertTrue(after["reads"]["ok"], after["reads"])
+
+    def test_every_step_of_a_proof_whose_preamble_names_what_reads_info_trees_has_them(self):
+        # The tactic server gave a step info trees only where its own text named what reads them, so a macro of the
+        # preamble that runs `try?` ran it without them, and found no suggestion, where `lean` closes the goal (B933).
+        preamble = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                    '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                    'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n'
+                    'macro "auto" : tactic => `(tactic| try?)\n')
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : 2 + 2 = 4 := by", preamble=preamble)
+            step = p.call(op="apply", state=root["state"], tactic="auto")
+            self.assertEqual((step["ok"], step.get("proved")), (True, True), step)
+
+    def test_the_engine_says_it_started_before_its_import(self):
+        # Behind `ssh`, whose own failure to start the engine exits 255 as the engine's end by a signal or a dropped
+        # connection does, a client tells them apart by the engine's first `[leaner]` line, which it wrote only after
+        # its import: an engine that ended during a long import was reported as `ssh`'s failure, no broken stream
+        # (B941). An import that fails ends it before that.
+        run = subprocess.run([LEAN, "-j1", "--turbo", "--imports", "No.Such.Module", "--mode", "pool", "--jobs", "1"],
+                             input="", capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(run.returncode, 0, run)
+        self.assertTrue(run.stderr.startswith("[leaner] importing 'No.Such.Module'\n"), run.stderr[:500])
+
+    def test_a_proof_has_info_trees_where_its_text_has_them_whatever_its_commands_turned_off(self):
+        # `lean` elaborates a theorem's proof in a task whose info state is its own: it starts with info trees whatever
+        # the commands before it did, and the commands after it go on without them where they were off. The checker
+        # elaborates the proof at once, and it kept the command's: after code that turned them off, `try?` found no
+        # suggestion in a text that names it, or in the proof of a header's macro that runs it, and a proof that only it
+        # closes was refused, one that `fail_if_success` expects to fail accepted (B937).
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        flag = 'open Lean Elab Command in\nrun_cmd do\n  if (← getInfoState).enabled then throwError "{} has them"\n\n'
+        reads = "by\n  run_tac do\n    {} (← Lean.Elab.getInfoState).enabled then throwError \"{}\"\n  trivial\n\n"
+        mechanism = (off + flag.format("the command before")
+                     + "theorem proof : True := " + reads.format("if !", "the proof has none")
+                     + flag.format("the command after") + "set_option Elab.async false in\ntheorem other : True := "
+                     + reads.format("if", "a proof that no task elaborates has them"))
+        header = suggest + 'macro "auto" : tactic => `(tactic| try?)\n' + off
+        rows = [dict(id="mechanism", target="proof", statement="True", cmd=mechanism),
+                dict(id="own", target="proof", statement="2 + 2 = 4",
+                     cmd=suggest + off + "theorem proof : 2 + 2 = 4 := by\n  try?"),
+                dict(id="own-guarded", target="proof", statement="2 + 2 = 4",
+                     cmd=suggest + off + "theorem proof : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl"),
+                dict(id="header", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd="theorem proof : 2 + 2 = 4 := by\n  auto"),
+                dict(id="header-guarded", target="proof", statement="2 + 2 = 4", header=header,
+                     cmd="theorem proof : 2 + 2 = 4 := by\n  fail_if_success auto\n  rfl")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for name in ("mechanism", "own", "header"):
+            self.assertTrue(verdicts[name]["ok"], (name, verdicts[name]["errors"]))
+        for name in ("own-guarded", "header-guarded"):
+            self.assertFalse(verdicts[name]["ok"], verdicts[name])
+            self.assertIn("fail_if_success", verdicts[name]["errors"][0], verdicts[name])
+
+    def test_headers_prepared_at_once_each_keep_their_own_info_trees(self):
+        # `--warm-contexts` elaborates a batch's trusted headers on several threads of one process before the workers
+        # fork. Whether the text being elaborated has info trees where `lean` has them (`Lean.Turbo.infoTreesLeftOut`) was
+        # the process's, which each header set for its length and then put back: a header that names `try?` and turns
+        # them off found it unset by the headers beside it when it proved a theorem, whose proof `lean` elaborates with
+        # them, so that `fail_if_success try?` succeeded, and its candidate, which `lean` refuses, was accepted (B943).
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        guarded = (suggest + off
+                   + "run_cmd IO.sleep 1500\n\ntheorem guarded : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl\n")
+        # Two threads take the headers in turn: one `guarded`, then `third`; the other `short`, which puts back what it
+        # found when it ends, then `long`, which unsets it while `guarded` proves its theorem, whichever began first.
+        headers = [("guarded", guarded), ("short", "run_cmd IO.sleep 500\n"), ("third", "def third := 3\n"),
+                   ("long", "run_cmd IO.sleep 3000\n")]
+        rows = [dict(id=name, target="t", statement="True", header=header, cmd="theorem t : True := trivial")
+                for name, header in headers]
+        for flags in ([], ["--warm-contexts"]):
+            with self.subTest(flags=flags):
+                verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", *flags)}
+                self.assertFalse(verdicts["guarded"]["ok"], verdicts["guarded"])
+                self.assertIn("fail_if_success", str(verdicts["guarded"]["errors"]), verdicts["guarded"])
+                for name in ("short", "third", "long"):
+                    self.assertTrue(verdicts[name]["ok"], verdicts[name])
+
+    def test_a_tactic_drops_the_goals_it_solved_as_in_lean(self):
+        # A tactic drops the goals that it solved when it ends, where `lean` records it in the info trees, which the
+        # checker leaves out: without them, a goal that `exact rfl` solved by unification stayed in the list after it,
+        # and a tactic of the text's own that reads the list after running another (`evalTactic`) found it there, where
+        # `lean` does not. One that expects every goal closed was refused, one that expects a goal left accepted, in a
+        # candidate or a trusted header, under `--strict` too, by `check-proof` and by the tactic server (B939).
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        steps = "apply Exists.intro\n  {} (exact rfl)"
+        proof = "theorem proof : ∃ n : Nat, n = 2 := by\n  " + steps
+
+        def check(name, verdict, closes):
+            if closes:
+                self.assertTrue(verdict["ok"], (name, verdict))
+            else:
+                self.assertFalse(verdict["ok"], (name, verdict))
+                self.assertIn("the solved goal was pruned", str(verdict.get("errors") or verdict.get("error")), verdict)
+
+        rows = [dict(id=f"{where} {tactic}", target="proof", statement="∃ n : Nat, n = 2",
+                     **(dict(header=tactics, cmd=proof.format(tactic)) if where == "header"
+                        else dict(cmd=tactics + "\n" + proof.format(tactic))))
+                for where in ("inline", "header") for tactic in ("expect_unpruned", "close_all")]
+        for flags in ([], ["--strict"]):
+            with self.subTest(flags=flags):
+                # Under `--strict` a candidate may not declare a tactic; a trusted header may.
+                chosen = [row for row in rows if not flags or row["id"].startswith("header")]
+                verdicts = {v["id"]: v for v in batch(chosen, "--mode", "pool", "--jobs", "1", *flags)}
+                for row in chosen:
+                    check(row["id"], verdicts[row["id"]], row["id"].endswith("close_all"))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : ∃ n : Nat, n = 2 := by", preamble=tactics)
+            for tactic in ("expect_unpruned", "close_all"):
+                step = p.call(op="apply", state=root["state"], tactic=steps.format(tactic).replace("\n  ", "\n"))
+                check(tactic, step, tactic == "close_all")
+                if tactic == "close_all":
+                    self.assertTrue(step.get("proved"), step)
+
+    def test_a_tactic_keeps_the_goals_it_solved_where_code_turned_info_trees_off_as_in_lean(self):
+        # Where code of a text that has info trees where `lean` has them turned them off, `lean`'s tactics record
+        # nothing and leave the goals they solved, as the checker's do in a candidate, which sets
+        # `Lean.Turbo.infoTreesLeftOut` for its length (B939). The tactic server did not set it for a step that names what
+        # reads them, and its tactics dropped those goals: one of the proof's own that expects a goal left refused a
+        # proof that `lean` accepts (B944); nor did `check-proof` (`resident.py`,
+        # `BatchTests.test_a_proof_checked_alone_keeps_the_goals_it_solved_where_code_turned_info_trees_off`).
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n')
+        # `modifyInfoState` names what reads them (`Lean.Turbo.readsInfoTrees`).
+        steps = ("run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n"
+                 "  apply Exists.intro\n  expect_unpruned (exact rfl)")
+        row = dict(id="candidate", target="proof", statement="∃ n : Nat, n = 2",
+                   cmd=tactics + "\ntheorem proof : ∃ n : Nat, n = 2 := by\n  " + steps)
+        verdict, = batch([row], "--mode", "pool", "--jobs", "1")
+        self.assertTrue(verdict["ok"], verdict)
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem proof : ∃ n : Nat, n = 2 := by", preamble=tactics)
+            step = p.call(op="apply", state=root["state"], tactic=steps.replace("\n  ", "\n"))
+            self.assertNotIn("error", step, step)
+            self.assertTrue(step.get("proved"), step)
+
+    def test_leaners_lean_keeps_the_goals_a_tactic_solved_where_info_trees_are_off_as_lean_does(self):
+        # Outside the checker, as in Leaner's own `lean`, nothing leaves the info trees out, and a tactic drops the goals
+        # it solved only where it records itself in them, as Lean's does. B939's rule dropped them wherever the trees were
+        # off but where the checker had said that it kept them, which it never says there: after code turned them off,
+        # in a theorem's proof or in the commands before one that no task elaborates, and where `deriving DecidableEq`
+        # elaborates its script with them off, a file that Lean refuses compiled and one that it accepts failed (B951).
+        # The verdicts are stock v4.35.0's on the same files.
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        proof = "theorem proof : ∃ n : Nat, n = 2 := by\n  {}apply Exists.intro\n  {} (exact rfl)\n"
+        files = {}
+        for tactic, kept in (("close_all", False), ("expect_unpruned", True)):
+            turned_off = "run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }\n  "
+            files[f"proof-{tactic}"] = (tactics + "\n" + proof.format(turned_off, tactic), kept)
+            files[f"command-{tactic}"] = (tactics + off + "set_option Elab.async false\n\n" + proof.format("", tactic), kept)
+            # A theorem's proof that a task elaborates has them, whatever the commands before it did.
+            files[f"task-{tactic}"] = (tactics + off + proof.format("", tactic), not kept)
+        for name, tactic in (("p0", "expect_unpruned"), ("p1", "expect_pruned")):
+            files[f"deriving-{name}"] = (DERIVING_TACTICS + DERIVING_OVERRIDE.format(tactic) + DERIVING + "\n", name == "p1")
+        with tempfile.TemporaryDirectory(prefix="leaner-trees-") as directory:
+            for name, (text, ok) in files.items():
+                with self.subTest(file=name):
+                    path = os.path.join(directory, name + ".lean")
+                    Path(path).write_text("import Lean\n" + text)
+                    run = subprocess.run([LEAN, "-j1", "-DautoImplicit=false", "-DrelaxedAutoImplicit=false", path],
+                                         capture_output=True, text=True, timeout=300)
+                    self.assertEqual(run.returncode == 0, ok, (name, run.stdout[-2000:], run.stderr[-2000:]))
+
+    def test_a_tactic_keeps_the_goals_it_solved_where_a_deriving_handler_turned_info_trees_off_as_in_lean(self):
+        # `deriving DecidableEq` elaborates its script with info trees off, where `lean`'s tactics keep the goals they
+        # solved. The checker, which leaves the trees out of a text that names nothing that reads them, dropped them
+        # there, and a tactic of the text's own that the script runs saw a list that `lean`'s does not: a candidate that
+        # `lean` refuses was accepted, and one that it accepts refused, its tactics in the candidate or in the trusted
+        # header (B952). A text that names `deriving` has the trees where `lean` has them. Stock v4.35.0 refuses p0 and
+        # accepts p1.
+        rows = []
+        for name, tactic in (("p0", "expect_unpruned"), ("p1", "expect_pruned")):
+            text = DERIVING_TACTICS + DERIVING_OVERRIDE.format(tactic)
+            rows.append(dict(id=f"inline {name}", target="t", statement="True", cmd=text + DERIVING))
+            rows.append(dict(id=f"header {name}", target="t", statement="True", header=text, cmd=DERIVING))
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for row in rows:
+            self.assertEqual(verdicts[row["id"]]["ok"], row["id"].endswith("p1"), verdicts[row["id"]])
+
+    def test_a_tactic_keeps_the_goals_it_solved_where_library_code_reached_by_other_names_turned_info_trees_off(self):
+        # B952 kept the info trees for a text that names `deriving` or `doc.verso`, which run library code that turns
+        # them off around tactics, but a text reaches that code by other names: `Lean.Elab.applyDerivingHandlers` runs
+        # `DecidableEq`'s handler, and `docs_to_verso` elaborates a docstring's `{given}` terms as Verso. There the
+        # checker's tactics dropped the goals they solved, where `lean`'s keep them: a candidate that `lean` refuses
+        # was accepted, and one that it accepts refused (B960). The names now match in any case, with `DocStringOf`.
+        # Stock v4.35.0 gave these verdicts to these texts after `import Lean`.
+        verso = ('/-- {{given}}`x := (by {} push_solved; exact 0) : Nat` -/\ndef foo := 1\n\ndocs_to_verso foo\n\n'
+                 'theorem t : True := trivial\n')
+        apply = (DERIVING_OVERRIDE + 'inductive T where\n  | mk (n : Nat)\n\n'
+                 'run_cmd Lean.Elab.applyDerivingHandlers ``DecidableEq #[``T]\n\ntheorem t : True := trivial\n')
+        stock = {"verso expect_unpruned": True, "verso expect_pruned": False,
+                 "apply expect_unpruned": False, "apply expect_pruned": True}
+        rows = [dict(id=f"{kind} {tactic}", target="t", statement="True", cmd=DERIVING_TACTICS + text.format(tactic))
+                for kind, text in (("verso", verso), ("apply", apply)) for tactic in ("expect_unpruned", "expect_pruned")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        for row in rows:
+            self.assertEqual(verdicts[row["id"]]["ok"], stock[row["id"]], verdicts[row["id"]])
+
+    def test_a_trusted_statement_s_tactics_drop_the_goals_they_solved_as_in_lean(self):
+        # `lean` elaborates the statement of `theorem proof : statement := …` with info trees, where its tactics drop
+        # the goals they solved. The checker elaborated a trusted statement with the trees left out and without
+        # `infoTreesLeftOut`, where its tactics kept those goals, and a statement that reads the goal list was another
+        # proposition than in `lean`: `(by goals_after_push : Nat) = 2` was `2 = 2`, where `lean` reads `1 = 2`, and
+        # a proof of `2 = 2` was accepted for it; the `= 1` that `lean` accepts was refused (B961). Stock v4.35.0
+        # accepts `theorem proof : (by goals_after_push : Nat) = 1 := rfl` after this header, and refuses
+        # `example : (by goals_after_push : Nat) = 2 := proof` for a `proof : 2 = 2`.
+        rows = [dict(id="restated", target="proof", header=STATEMENT_TACTICS, statement="(by goals_after_push : Nat) = 1",
+                     cmd="theorem proof : (by goals_after_push : Nat) = 1 := rfl"),
+                dict(id="other", target="proof", header=STATEMENT_TACTICS, statement="(by goals_after_push : Nat) = 2",
+                     cmd="theorem proof : 2 = 2 := rfl")]
+        for mode in ("pool", "inline"):
+            verdicts = {v["id"]: v for v in batch(rows, "--mode", mode, "--jobs", "1")}
+            self.assertTrue(verdicts["restated"]["ok"], (mode, verdicts["restated"]))
+            self.assertFalse(verdicts["other"]["ok"], (mode, verdicts["other"]))
+
+    def test_a_tactic_run_in_a_task_on_another_thread_drops_the_goals_it_solved_as_in_lean(self):
+        # A task's code ran on a thread whose `infoTreesLeftOut` was unset, where the checker had left the info trees
+        # out of the text: its tactics kept the goals they solved, where `lean`'s, whose task has the trees of the code
+        # that made it, drop them. In a process that runs tasks on other threads, the pool with `--mt-workers` or the
+        # tactic server, a candidate that `lean` refuses was accepted, and one that it accepts refused (B962). A task
+        # made by `Core.wrapAsync` (`asTask`, `TacticM.par*`) runs with the flag of the thread that made it. Stock
+        # v4.35.0 refuses the `expect_unpruned` file (`All parallel tasks failed`) and accepts the `expect_pruned` one.
+        in_task = ('-- Runs `t` in a task, as `TacticM.par`, `parFirst` and `asTask` do, with a copy of the state.\n'
+                   'open Lean Elab Tactic in\nelab "in_task " t:tactic : tactic => do\n  TacticM.parFirst [evalTactic t]\n\n')
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_task + f"theorem t : True := by\n  in_task {tactic} push_solved\n  trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem t : True := by", preamble=DERIVING_TACTICS + in_task)
+            refused = p.call(op="apply", state=root["state"], tactic="in_task expect_unpruned push_solved")
+            self.assertIn("error", refused, refused)
+            self.assertFalse(refused.get("proved"), refused)
+            kept = p.call(op="apply", state=root["state"], tactic="in_task expect_pruned push_solved")
+            self.assertNotIn("error", kept, kept)
+            self.assertTrue(p.call(op="apply", state=kept["state"], tactic="trivial").get("proved"), kept)
+
+    def test_a_command_run_in_a_task_on_another_thread_drops_the_goals_its_tactics_solved_as_in_lean(self):
+        # `Command.wrapAsync` makes its task's closure itself, not through `Core.wrapAsync`: a command that a text ran
+        # in such a task, started with `EIO.asTask`, ran on another thread with `infoTreesLeftOut` unset, where the
+        # checker had left the info trees out of the text, and its tactics kept the goals they solved, where `lean`'s
+        # drop them. With `--mt-workers`, a candidate that `lean` refuses was accepted, and one that it accepts refused
+        # (B966). Stock v4.35.0 refuses the `expect_unpruned` file ("the command in the task failed") and accepts the
+        # `expect_pruned` one.
+        in_cmd_task = ("-- Elaborates the command `c` in a task made by `Command.wrapAsync` (as "
+                       "`Command.wrapAsyncAsSnapshot` makes the linters'\n-- tasks), waits for it, and fails where the "
+                       "command logged an error.\nopen Lean Elab Command in\nelab \"in_cmd_task \" c:command : command => do\n"
+                       "  let act ← wrapAsync (fun (_ : Unit) => do\n"
+                       "      modify fun s => { s with messages := MessageLog.empty }\n      elabCommand c\n"
+                       "      if (← get).messages.hasErrors then throwError \"the command in the task failed\") none\n"
+                       "  match ← IO.wait (← EIO.asTask (act ())) with\n  | .ok _ => pure ()\n  | .error e => throw e\n\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_cmd_task + f"in_cmd_task example : True := by\n  {tactic} push_solved\n"
+                     "  trivial\n\ntheorem t : True := trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertIn("the command in the task failed", str(verdicts["expect_unpruned"]["errors"]), mode)
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+
+    def test_a_tactic_run_by_hand_in_an_io_task_on_another_thread_drops_the_goals_it_solved_as_in_lean(self):
+        # A task that a text's code starts by hand, with `IO.asTask`, `IO.mapTask` or `IO.bindTask` of a monad that it
+        # runs itself with a copy of its state, ran on another thread with `infoTreesLeftOut` unset, where the checker
+        # had left the info trees out of the text: its tactics kept the goals they solved, where `lean`'s, whose copy of
+        # the state has the trees, drop them. Where tasks run on other threads (the pool with `--mt-workers`,
+        # `--mode inline`, the tactic server), a candidate that `lean` refuses was accepted, and one that it accepts
+        # refused (B978). Such a task now runs with the flag of the thread that started it (`runtime/io.cpp`). Stock
+        # v4.35.0 refuses the `expect_unpruned` file ("in the task: the solved goal was pruned") and accepts the
+        # `expect_pruned` one.
+        in_io_task = (
+            "-- `t` run on a goal of its own, by hand, with a copy of the state, as code that runs a monad by hand "
+            "does: an action that\n-- fails where `t` failed.\n"
+            "open Lean Elab Tactic Meta Term in\ndef byHand (t : Syntax) : TacticM (IO Unit) := do\n"
+            "  let ctx ← readThe Core.Context\n  let st ← getThe Core.State\n"
+            "  let act : TermElabM Unit := do\n    let g ← mkFreshExprMVar (mkConst ``True)\n"
+            "    discard <| Tactic.run g.mvarId! (evalTactic t)\n"
+            "  return do\n    let (_, st') ← ((act.run {} {}).run {} {}).toIO ctx st\n"
+            "    for m in st'.messages.toList do\n"
+            "      if m.severity == .error then throw (IO.userError (← m.data.toString))\n\n"
+            "-- Runs `t` that way in tasks started with `IO.asTask`, `IO.mapTask` and `IO.bindTask`, and fails where "
+            "it failed.\n"
+            "open Lean Elab Tactic in\nelab \"in_io_task \" t:tactic : tactic => do\n  let io ← byHand t\n"
+            "  let starts : List (BaseIO (Task (Except IO.Error Unit))) := [IO.asTask io,\n"
+            "    IO.mapTask (fun _ => io) (.pure ()), IO.bindTask (.pure ()) (fun _ => do io; return .pure (.ok ()))]\n"
+            "  for start in starts do\n"
+            "    if let .error e := (← IO.wait (← start)) then throwError m!\"in the task: {e}\"\n\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + in_io_task + f"theorem t : True := by\n  in_io_task {tactic} push_solved\n"
+                     "  trivial\n")
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool", "--mt-workers"), ("--mode", "inline"), ("--mode", "pool")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            self.assertFalse(verdicts["expect_unpruned"]["ok"], (mode, verdicts["expect_unpruned"]))
+            self.assertIn("the solved goal was pruned", str(verdicts["expect_unpruned"]["errors"]), mode)
+            self.assertTrue(verdicts["expect_pruned"]["ok"], (mode, verdicts["expect_pruned"]))
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl="theorem t : True := by", preamble=DERIVING_TACTICS + in_io_task)
+            refused = p.call(op="apply", state=root["state"], tactic="in_io_task expect_unpruned push_solved")
+            self.assertIn("error", refused, refused)
+            self.assertIn("the solved goal was pruned", str(refused), refused)
+            kept = p.call(op="apply", state=root["state"], tactic="in_io_task expect_pruned push_solved")
+            self.assertNotIn("error", kept, kept)
+            self.assertTrue(p.call(op="apply", state=kept["state"], tactic="trivial").get("proved"), kept)
+
+    def test_a_suggester_s_tactics_keep_the_goals_they_solved_as_in_lean(self):
+        # Lean runs the code suggesters of documentation with the info trees off, for each code element that
+        # `Lean.Doc.elabInline` or `elabBlock` elaborates, so their tactics keep the goals they solved. A text reached
+        # them through a suggester of its own (`@[doc_code_suggestions]`) and `Lean.Doc.elabInline`, with none of the
+        # names that `readsInfoTrees` looks for, and the checker, which had left the trees out, dropped those goals: a
+        # candidate that `lean` accepts was refused, and one that it refuses accepted (B967). The checker now leaves no
+        # trees out where Lean runs the suggesters (B972). Stock v4.35.0 accepts the `expect_unpruned` file (warning
+        # that the code element could be more specific) and refuses the `expect_pruned` one ("the solved goal was
+        # kept").
+        suggester = (
+                     "-- A suggester for the code elements of documentation, of the text's own: it elaborates a term whose tactic "
+                     "block reads\n"
+                     "-- the goals, and logs what that block threw.\n"
+                     "open Lean Elab Term Doc in\n"
+                     "@[doc_code_suggestions]\n"
+                     "def runsTactics (_code : StrLit) : DocM (Array CodeSuggestion) := do\n"
+                     "  try\n"
+                     "    discard <| elabTermAndSynthesize (← `((by TACTIC push_solved; exact 0 : Nat))) none\n"
+                     "  catch e => logError e.toMessageData\n"
+                     "  return #[]\n"
+                     "\n"
+                     "-- Elaborates a documentation code element, as Lean elaborates one of a docstring: Lean runs the suggesters "
+                     "with the info\n"
+                     "-- trees turned off around them.\n"
+                     "open Lean Elab Term Doc in\n"
+                     "open scoped Lean.Doc.Syntax in\n"
+                     "run_cmd Command.liftTermElabM do\n"
+                     "  discard <| (elabInline (← `(inline|code(\"x\")))).exec ``Nat.zero (mkNullNode #[])\n"
+                     "\n"
+                     "theorem t : True := trivial\n")
+        rows = [dict(id=tactic, target="t", statement="True",
+                     cmd=DERIVING_TACTICS + suggester.replace("TACTIC", tactic))
+                for tactic in ("expect_unpruned", "expect_pruned")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        self.assertTrue(verdicts["expect_unpruned"]["ok"], verdicts["expect_unpruned"])
+        self.assertFalse(verdicts["expect_pruned"]["ok"], verdicts["expect_pruned"])
+        self.assertIn("the solved goal was kept", str(verdicts["expect_pruned"]["errors"]))
+
+    def test_lean_s_own_code_suggesters_run_the_text_s_tactics_as_in_lean(self):
+        # Lean runs the code suggesters of documentation with the info trees off, for each code element that
+        # `Lean.Doc.elabInline` or `elabBlock` elaborates, and its own `suggestLean` and `suggestLeanTermBlock`
+        # elaborate a code element that is one name, which runs the tactics of the auto-params of the constant it
+        # names: there they keep the goals they solved. A text reached them with none of the names that
+        # `readsInfoTrees` looks for, and the checker, which had left the trees out, dropped those goals: a candidate
+        # that `lean` accepts was refused, and one that it refuses accepted, in every mode (B972). The checker now
+        # leaves no trees out where Lean runs the suggesters. The tactics log what they find, as `suggestLean`
+        # swallows what they throw. Stock v4.33.0, v4.34.0 and v4.35.0 accept each `expect_unpruned` file (warning
+        # that the code could be more specific) and refuse each `expect_pruned` one ("the solved goal was kept").
+        elaborate = {"inline": "elabInline (← `(inline|code(\"foo\")))",
+                     "block": "elabBlock (← `(block| ``` | \"foo\" ```))"}
+        rows = [dict(id=f"{kind}-{tactic}", target="t", statement="True",
+                     cmd=DERIVING_TACTICS.replace("throwError", "logError")
+                     + f"def foo (_h : True := by {tactic} push_solved; trivial) : Nat := 0\n\n"
+                     "-- Elaborates a documentation code element that names `foo`, as Lean elaborates one of a "
+                     "docstring.\n"
+                     "open Lean Elab Term Doc in\nopen scoped Lean.Doc.Syntax in\nrun_cmd Command.liftTermElabM do\n"
+                     f"  discard <| ({elaborate[kind]}).exec ``Nat.zero (mkNullNode #[])\n\n"
+                     "theorem t : True := trivial\n")
+                for kind in elaborate for tactic in ("expect_unpruned", "expect_pruned")]
+        for mode in (("--mode", "pool"), ("--mode", "pool", "--mt-workers")):
+            verdicts = {v["id"]: v for v in batch(rows, *mode, "--jobs", "1")}
+            for kind in elaborate:
+                unpruned, pruned = verdicts[f"{kind}-expect_unpruned"], verdicts[f"{kind}-expect_pruned"]
+                self.assertTrue(unpruned["ok"], (mode, unpruned))
+                self.assertFalse(pruned["ok"], (mode, pruned))
+                self.assertIn("the solved goal was kept", str(pruned["errors"]), mode)
+
+    def test_a_tactic_server_step_after_code_turned_info_trees_off_keeps_the_goals_it_solves_as_in_lean(self):
+        # In `lean`, the tactics after code that turned the info trees off keep the goals they solved, for the rest of
+        # the proof. The tactic server began each step with them on only where the proof's text named what reads them,
+        # and left them out elsewhere, where its tactics drop those goals: after a step that turned them off, a proof
+        # that `lean` refuses was proved, and one that it accepts refused. So too in a proof whose declaration `lean`
+        # elaborates in the command, after a preamble that turned them off (`Elab.async false`), whose steps began with
+        # them on (B953). Stock v4.35.0 gives the same verdicts on the preamble, declaration and steps as a file.
+        tactics = ('open Lean Elab Tactic in\nelab "expect_unpruned " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  if (← getGoals).isEmpty then throwError "the solved goal was pruned"\n\n'
+                   'open Lean Elab Tactic in\nelab "close_all " t:tactic : tactic => do\n  evalTactic t\n'
+                   '  unless (← getGoals).isEmpty do throwError "close_all: {(← getGoals).length} goal(s) left"\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        decl = "theorem proof : ∃ n : Nat, n = 2 := by"
+
+        def check(name, step, kept):
+            if kept == (name == "expect_unpruned"):
+                self.assertNotIn("error", step, (name, step))
+                self.assertTrue(step.get("proved"), (name, step))
+            else:
+                self.assertIn("goal", str(step.get("error")), (name, step))
+                self.assertFalse(step.get("proved"), (name, step))
+
+        with Server("--mode", "tactic") as p:
+            root = p.call(op="init", decl=decl, preamble=tactics)
+            turned_off = p.call(op="apply", state=root["state"],
+                                tactic="run_tac Lean.Elab.modifyInfoState fun s => { s with enabled := false }")
+            self.assertNotIn("error", turned_off, turned_off)
+            for tactic in ("expect_unpruned", "close_all"):
+                check(tactic, p.call(op="apply", state=turned_off["state"],
+                                     tactic=f"apply Exists.intro\n{tactic} (exact rfl)"), True)
+            # The declaration's tactic block has the trees of its command where `lean` elaborates it there, and those of
+            # the task in which `lean` elaborates a theorem's proof otherwise, which starts with them.
+            for option, kept in (("set_option Elab.async false\n", True), ("", False)):
+                root = p.call(op="init", decl=decl, preamble=tactics + off + option)
+                for tactic in ("expect_unpruned", "close_all"):
+                    check(tactic, p.call(op="apply", state=root["state"],
+                                         tactic=f"apply Exists.intro\n{tactic} (exact rfl)"), kept)
+
+    def test_a_candidate_after_a_header_that_turned_info_trees_off_has_none_where_lean_has_none(self):
+        # A candidate that names what reads info trees was given them from its first command, also after a trusted
+        # header that names one and whose code turned them off, where `lean` elaborates the commands after the header
+        # without them (but for a theorem's proof, which a task elaborates): an `example` whose `try?` found the
+        # suggestion that `lean`'s does not find was accepted, and one that `fail_if_success` expects to fail refused
+        # (B955). Stock v4.35.0 refuses `ex` and accepts `ex-guarded`.
+        suggest = ('open Lean Elab Tactic in\nelab "suggest_rfl" : tactic => do\n'
+                   '  Lean.Meta.Tactic.TryThis.addSuggestion (← getRef) (← `(tactic| rfl))\n\n'
+                   'register_try?_tactic suggest_rfl\n\nset_option debug.tactic.try.onlyUserSuggestions true\n')
+        off = "\nopen Lean Elab Command in\nrun_cmd modifyInfoState fun s => { s with enabled := false }\n\n"
+        rows = [dict(id="ex", target="proof", statement="2 + 2 = 4", header=suggest + off,
+                     cmd="example : 2 + 2 = 4 := by\n  try?\n\ntheorem proof : 2 + 2 = 4 := rfl"),
+                dict(id="ex-guarded", target="proof", statement="2 + 2 = 4", header=suggest + off,
+                     cmd="example : 2 + 2 = 4 := by\n  fail_if_success try?\n  rfl\n\ntheorem proof : 2 + 2 = 4 := rfl")]
+        verdicts = {v["id"]: v for v in batch(rows, "--mode", "pool", "--jobs", "1")}
+        self.assertFalse(verdicts["ex"]["ok"], verdicts["ex"])
+        self.assertIn("try?", str(verdicts["ex"]["errors"]), verdicts["ex"])
+        self.assertTrue(verdicts["ex-guarded"]["ok"], verdicts["ex-guarded"])
+
+    def test_the_engine_says_it_imports_the_modules_of_a_snapshot_it_saves(self):
+        # A run that saves a snapshot imports the modules it names, and one that loads a snapshot imports it: the first
+        # said that it imported the snapshot it was to write (B956). A snapshot is loaded for the imports it was saved
+        # for, which the default `Std` is not.
+        with tempfile.TemporaryDirectory(prefix="leaner-snapshot-") as directory:
+            snap = os.path.join(directory, "init.snap")
+            for args, line in ((["--imports", "Init", "--save-snapshot", snap], "[leaner] importing 'Init'\n"),
+                               (["--imports", "Init", "--snapshot", snap], f"[leaner] importing snapshot {snap}\n")):
+                run = subprocess.run([LEAN, "-j1", "--turbo", *args, "--mode", "pool", "--jobs", "1", "--spares", "0"],
+                                     input="", capture_output=True, text=True, timeout=120)
+                self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+                self.assertTrue(run.stderr.startswith(line), (line, run.stderr[:500]))
 
 
 BUSY = ("theorem proof : True := by\n"
@@ -3732,8 +8290,12 @@ class CancellationTests(unittest.TestCase):
             def row(i, cmd):
                 return dict(id=i, target="proof", statement="True", cmd=cmd)
 
+            # The process that signals the worker stays until the worker has taken the signal: macOS keeps one record of
+            # a process's pending signals' senders, which a child's exit overwrites, and a stop whose sender the worker
+            # cannot tell counts as the pool's (`lean_turbo_sent_by_process`), so with a busy machine `X` ran a fourth
+            # time when `kill` exited before the worker took its signal (B633).
             x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
-                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "    { cmd := \"/bin/sh\", args := #[\"-c\", \"kill -USR1 \" ++ toString (← IO.Process.getPID) ++ \"; sleep 2\"] }\n"
                          "theorem proof : True := trivial\n")
 
             def p(i):
@@ -3816,8 +8378,12 @@ class CancellationTests(unittest.TestCase):
             def slow(i):
                 return row(i, f"theorem proof : True := by\n  run_tac (IO.sleep 4000 : IO Unit)\n  trivial\n-- {i}\n")
 
+            # The process that signals the worker stays until the worker has taken the signal: macOS keeps one record of
+            # a process's pending signals' senders, which a child's exit overwrites, and a stop whose sender the worker
+            # cannot tell counts as the pool's (`lean_turbo_sent_by_process`), so with a busy machine `X` ran a fourth
+            # time when `kill` exited before the worker took its signal (B633).
             x = row("X", f"run_cmd do\n  {note('X')}\n  discard <| IO.Process.output\n"
-                         "    { cmd := \"kill\", args := #[\"-USR1\", toString (← IO.Process.getPID)] }\n"
+                         "    { cmd := \"/bin/sh\", args := #[\"-c\", \"kill -USR1 \" ++ toString (← IO.Process.getPID) ++ \"; sleep 2\"] }\n"
                          "theorem proof : True := trivial\n")
             r = row("R", f"theorem proof : True := by\n  run_tac do\n    {note('R')}\n"
                          "    for _ in [0:40] do\n      IO.sleep 50\n      Lean.Core.checkSystem \"r\"\n"
@@ -4024,17 +8590,27 @@ class CancellationTests(unittest.TestCase):
         self.assertEqual((got["short"]["timeout"], got["long"]["ok"]), (True, True), got)
 
     def test_a_binding_check_that_is_stopped_is_reported_as_stopped(self):
-        """A deadline or a cancellation that stops the kernel while it binds the target to the statement is
-        what the verdict reports: the kernel found nothing wrong with the proof, so no other error goes with it."""
-        # The kernel takes seconds to see that `slowCount 2000000` is `2000000`; the candidate itself is instant.
-        slow = dict(header="def slowCount (n : Nat) : Nat := Nat.rec 0 (fun _ acc => acc + 1) n\n",
-                    target="proof", statement="slowCount 2000000 = 2000000",
-                    cmd="theorem proof : 2000000 = 2000000 := rfl")
-        got = batch([dict(slow, id="deadline", deadline_ms=300)], "--mode", "pool", "--jobs", "1")[0]
+        """A deadline or a cancellation that stops the binding of the target to the statement is what the verdict
+        reports: nothing was found wrong with the proof, so no other error goes with it."""
+        # Seeing that `slowTotal` is 134545500 takes millions of steps, none of them nested more than a few hundred deep;
+        # the candidate itself is instant. The candidate lifts its limits, so Lean's elaborator does not decide the
+        # binding within Lean's default limits, and decides it in the candidate's (B803), as long as it takes: the
+        # deadline stops it (the whole binding, the kernel's check included, takes 22 s on an M5 Max; with the default
+        # limits the elaborator refuses it). Until B803 the kernel bound it first; recursing two million deep through
+        # `Nat.rec` it fails on a worker's stack, and a stop that came as it failed reported the kernel's error as well
+        # (B797: a deadline of 3 s on the v4.33.0 build).
+        slow = dict(header="def slowCountFrom (k n : Nat) : Nat := Nat.rec k (fun _ acc => acc + 1) n\n"
+                           "def slowRow (i : Nat) : Nat :=\n"
+                           "  Nat.rec 0 (fun j acc => acc + slowCountFrom (i * 1000 + j) 300) 300\n"
+                           "def slowTotal : Nat := Nat.rec 0 (fun i acc => acc + slowRow i) 30\n",
+                    target="proof", statement="slowTotal = 134545500",
+                    cmd="set_option maxRecDepth 100000000\nset_option maxHeartbeats 0\n"
+                        "theorem proof : 134545500 = 134545500 := rfl")
+        got = batch([dict(slow, id="deadline", deadline_ms=3000)], "--mode", "pool", "--jobs", "1")[0]
         self.assertEqual((got["ok"], got["timeout"], got["errors"]), (False, True, ["deadline exceeded"]), got)
         with Server("--mode", "pool", "--stream", "--spares", "0") as server:
             server.send(dict(slow, id="cancel"))
-            time.sleep(1.0)
+            time.sleep(2.0)
             server.send(dict(op="cancel", id="cancel"))
             got = server.receive()
             self.assertEqual((got["ok"], got["canceled"], got["errors"]), (False, True, ["canceled"]), got)
@@ -4080,7 +8656,8 @@ class CancellationTests(unittest.TestCase):
                      cmd=goal + f"set_option librarySearch.shards 3 in set_option librarySearch.shard {i} in exact?")
                 for i in range(3)]
         rows.append(dict(id="whole", target="proof", statement="∀ a b : Nat, a + b = b + a", cmd=goal + "exact?"))
-        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1")}
+        # Checked text knows the options Leaner adds only with `LEANER_ADDED_OPTIONS=1` (B734).
+        got = {r["id"]: r for r in batch(rows, "--mode", "pool", "--jobs", "1", env=ADDED_OPTIONS)}
         self.assertTrue(got["whole"]["ok"], got["whole"])
         self.assertTrue(any(got[f"shard{i}"]["ok"] for i in range(3)), got)
         self.assertTrue(any(not got[f"shard{i}"]["ok"] for i in range(3)), got)

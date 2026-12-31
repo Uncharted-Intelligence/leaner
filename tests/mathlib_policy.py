@@ -69,6 +69,21 @@ class MathlibPolicy(unittest.TestCase):
                 self.assertEqual(answer.get("policy"), "code-execution", answer)
                 self.assertIn("refused by --strict: an Aesop `tactic` rule", answer["errors"], answer)
 
+    def test_strict_refuses_the_library_tactics_that_suggest_the_proof_they_ran(self):
+        """Batteries' `squeeze_scope` suggests the `simp only` calls of the `simp`s in it, Mathlib's `try_this` its own
+        tactic, and Aesop with `traceScript` the script of the proof it found, as `simp?`, `aesop?` do: `--strict`
+        refused those by their `?` alone (B940)."""
+        rows = [dict(id=name, target="t", statement="(2 : Nat) + 2 = 4", cmd=f"theorem t : (2 : Nat) + 2 = 4 := by\n  {tac}")
+                for name, tac in (("squeeze_scope", "squeeze_scope\n    simp"), ("try_this", "try_this rfl"),
+                                  ("traceScript", "aesop (config := { traceScript := true })"),
+                                  ("plain", "aesop"))]
+        answers = run_rows(rows, "--strict")
+        for name in ("squeeze_scope", "try_this", "traceScript"):
+            self.assertFalse(answers[name]["ok"], (name, answers[name]))
+            self.assertEqual(answers[name].get("policy"), "search", (name, answers[name]))
+            self.assertNotIn("Try this", json.dumps(answers[name]), (name, answers[name]))
+        self.assertTrue(answers["plain"]["ok"], answers["plain"])
+
     def test_every_kind_the_policy_matches_exists_with_mathlib(self):
         """A kind renamed or missing would match nothing: what the deny table refuses would pass. The server's test
         tactics are defined by a module of Lean's that Mathlib does not import (`policy_kinds.LEAN_ONLY_MODULES`):

@@ -95,7 +95,11 @@ of patches). For the base version (`v4.35.0`), the assembled tree
    `v4.34.0`), generate a single-file `git diff` against that stock upstream
    tag, place it under `patches/overrides/<range>/`, and register it under that
    group's `overrides` array in [manifest.json](manifest.json) with a SemVer
-   constraint (for example `">=4.33.0,<4.35.0"`).
+   constraint (for example `">=4.33.0,<4.35.0"`). For an upstream file that the
+   older releases do not have (such as `v4.35.0`'s `src/runtime/mimalloc.cpp`),
+   register `{"match": ..., "file": ..., "absent": true}` instead: its section
+   is not applied there, and `build-version.sh` refuses the entry if that
+   release has the file after all.
 
 4. **Build, check IR ABI, and test every supported version:**
    ```sh

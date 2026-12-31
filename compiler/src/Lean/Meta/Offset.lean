@@ -36,7 +36,9 @@ partial def evalNat (e : Expr) : OptionT MetaM Nat := do
 where
   evalPow (b n : Expr) : OptionT MetaM Nat := do
     let n ← evalNat n
-    guard (← checkExponent n)
+    unless ← checkExponent n do
+      noteRefusedPower
+      failure
     return (← evalNat b) ^ n
   visit e := do
     match_expr e with

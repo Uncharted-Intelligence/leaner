@@ -24,6 +24,20 @@ def digest(path):
     return result.hexdigest()
 
 
+def build_digest(lean):
+    """A digest of the Lean build that `lean` belongs to: `lean` itself, a launcher that is the same in every Leaner
+    build of a release, and the runtime and core libraries beside it (`lib/lean`), whose code a module"s generated C
+    copies where it specializes it. A digest of `lean` alone let an overlay made by one build be compiled into a
+    native bundle by another (B618)."""
+    lean = Path(lean).resolve()
+    lib = lean.parent.parent / "lib" / "lean"
+    result = hashlib.sha256(f"lean {digest(lean)}\n".encode())
+    for path in sorted(lib.iterdir()) if lib.is_dir() else []:
+        if path.name.startswith(("libleanshared", "libInit_shared")) and path.suffix in (".dylib", ".so"):
+            result.update(f"{path.name} {digest(path)}\n".encode())
+    return result.hexdigest()
+
+
 def link_package(source, target):
     """Lean selects a whole package root, so retain its untouched siblings too."""
     for path in source.iterdir():
@@ -103,7 +117,7 @@ def main():
                 "checks": checks, "build_and_checks_s": time.monotonic() - started,
                 "dependency_storage": "Symlinks to the existing immutable Mathlib build"}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    native = {"format": "leaner-native-overlay/v1", "lean_sha256": digest(lean),
+    native = {"format": "leaner-native-overlay/v2", "lean_build_sha256": build_digest(lean),
               "modules": {manifest["module"]: {"c": str(native_c.relative_to(output)),
                           "sha256": digest(native_c), "artifacts": artifacts}}}
     (output / "native.json").write_text(json.dumps(native, indent=2) + "\n")

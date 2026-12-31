@@ -14,9 +14,14 @@ modules named in `STOCK_REPLAY_IMPORTS` (separated by spaces or commas), as its 
 
 With `ROWS`, the requests as JSON lines (`id`, `target`, `statement`, `header`), each export is also bound to
 its row's statement as standard Lean elaborates it: after the row's header, as Lean closes a theorem stated
-there, in the imported environment. The theorem `statement := @target`, at the statement's universes, then goes
-through the kernel as well. So neither Leaner's kernel nor its elaborator of the statement is trusted for what
-this accepts.
+there, in the imported environment. The theorem `statement := @target` then goes through the kernel as well, at
+the statement's universes: the target's at those in order, or else at levels that the two types match or the
+statement's universes, nearest first to those matched first (`bindStatement`), after the levels Leaner bound it at
+(the export's `.challenge.json`). Lean's elaborator binds the target where unification puts its universes, which the
+kernel does not search for; whatever levels the kernel takes, the target proves the statement. So neither Leaner's
+kernel nor its elaborator of the statement is trusted for what this accepts. The kernel binds each row within
+`STOCK_REPLAY_ROW_SECONDS` (120 by default), with no limit on heartbeats or depth; a row it has not bound by then is
+`undecided`.
 
 The export of the request `id` is the file `{safeFileName id}-{pid}-{time}.olean`
 (`Lean.Turbo.Engine.termFileFor`; files Leaner named `{safeFileName id}.olean` before are found as well), so an
@@ -26,12 +31,12 @@ left over with a row left over whose statement standard Lean does not elaborate 
 a statement); an export left over after that is refused. So two exports of an id that prove one statement do not
 pass for two rows that state different things. The rows of an id must all be in the same `ROWS`.
 
-Prints one JSON line per export refused or unbound, then a summary: the exports checked (`files`), the constants
-replayed, `bound`, `unbound` and `refused`, and with `ROWS` also the rows read, the rows no export is paired with
-(`rows_without_export`: Leaner did not accept them, they were not sent, or their exports were refused) and the
-exports named for no row, which are not checked (`exports_without_row`). Exits 1 if an export was refused, or if
-nothing was checked: `DIR` holds no export, or none named for a row of `ROWS`. A re-check that checks nothing has
-not checked what the pool accepted.
+Prints one JSON line per export refused, undecided or unbound, then a summary: the exports checked (`files`), the
+constants replayed, `bound`, `unbound`, `refused` and `undecided`, and with `ROWS` also the rows read, the rows no
+export is paired with (`rows_without_export`: Leaner did not accept them, they were not sent, or their exports were
+refused or undecided) and the exports named for no row, which are not checked (`exports_without_row`). Exits 1 if an
+export was refused or undecided, or if nothing was checked: `DIR` holds no export, or none named for a row of
+`ROWS`. A re-check that checks nothing has not checked what the pool accepted.
 -/
 
 /-- A copy of the export at `path`, at `copy`, whose header names the commit of the `lean` running this. A Leaner
@@ -96,16 +101,19 @@ def statementOf (env : Environment) (header statement : String) : IO (Except Str
     return .ok (info.levelParams, info.type)
   | _ => return .error "the statement was not added"
 
-/-- What the universe parameters of a pattern stand for, where its levels and another term's run in parallel. -/
-partial def matchLevel (p l : Level) (found : NameMap Level) : NameMap Level :=
+/-- What the universe parameters of a pattern may stand for, where its levels and another term's run in parallel:
+every level found for each, in the order found. -/
+partial def matchLevel (p l : Level) (found : NameMap (Array Level)) : NameMap (Array Level) :=
   match p, l with
-  | .param n, l => if found.contains n then found else found.insert n l
+  | .param n, l =>
+    let levels := found.getD n #[]
+    if levels.contains l then found else found.insert n (levels.push l)
   | .succ p, .succ l => matchLevel p l found
   | .max p q, .max l m | .imax p q, .imax l m => matchLevel q m (matchLevel p l found)
   | _, _ => found
 
 /-- `matchLevel` over two terms of the same shape, for at most `budget` nodes. -/
-partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
+partial def matchLevels (p e : Expr) : StateM (NameMap (Array Level) × Nat) Unit := do
   let (found, budget) ← get
   if budget == 0 then return
   set (found, budget - 1)
@@ -122,27 +130,105 @@ partial def matchLevels (p e : Expr) : StateM (NameMap Level × Nat) Unit := do
   | _, _ => pure ()
 
 /-- Adds `theorem _stock_bound.{params} : type := @target.{levels}` to `env`: the kernel decides whether the
-target proves the statement. -/
-def bind (env : Kernel.Environment) (target : Name) (params : List Name) (type : Expr) (levels : List Level) :
-    IO (Except String Unit) := do
+target proves the statement, with no limit on heartbeats or depth, as `Kernel.Environment.replay` checks the export
+(the candidate may have lifted `maxRecDepth` for what its proof needs: B871). -/
+def bind (env : Kernel.Environment) (target : Name) (params : List Name) (type : Expr) (levels : List Level)
+    (tk : IO.CancelToken) : IO (Except String Unit) := do
   let decl := Declaration.thmDecl { name := `_stock_bound, levelParams := params, type, value := mkConst target levels }
-  match env.addDecl (Lean.Option.set {} maxHeartbeats 0) decl with
+  match env.addDecl (Lean.Option.set (Lean.Option.set {} maxHeartbeats 0) maxRecDepth 0) decl (some tk) with
   | .ok _ => return .ok ()
   | .error e => return .error s!"the target does not prove the statement: {← (e.toMessageData {}).toString}"
 
-/-- Binds `target`, a theorem of `env`, to the statement: at the statement's universes in order, as Leaner
-proposes first, or else at those its type matches. -/
+/-- How many lists of levels `bindStatement` tries at most after the statement's universes in order. -/
+def maxLevelTries := 16
+
+/-- The lists of positions, one below each of `sizes`, that add up to `sum`. -/
+def positionsSummingTo : List Nat → Nat → List (List Nat)
+  | [], sum => if sum == 0 then [[]] else []
+  | size :: rest, sum =>
+    (List.range (min size (sum + 1))).flatMap fun i => (positionsSummingTo rest (sum - i)).map (i :: ·)
+
+/-- What `bindStatement` found: the target proves the statement, does not at any levels tried, or the kernel had not
+decided when the row's time ran out. -/
+inductive Binding where
+  | bound
+  | refused (why : String)
+  | undecided (why : String)
+
+/-- Binds `target`, a theorem of `env`, to the statement: at `hint`, the levels Leaner bound it at, then at the
+statement's universes in order, or else at levels that its type matches or the statement's universes, at most
+`maxLevelTries` lists of them, nearest first to the levels each parameter matched first (by the sum of their
+positions among each parameter's choices). Lean's elaborator binds the target where unification puts its universes:
+`max a b` against `max u v` and `a` against `v` give `[v, u]`, where matching keeps `a := u` first (B871). Stops
+once `tk` is set. -/
 def bindStatement (env : Kernel.Environment) (target : Name) (actual : TheoremVal) (params : List Name)
-    (type : Expr) : IO (Except String Unit) := do
-  let inOrder : Except String Unit ← if actual.levelParams.length == params.length
-    then bind env target params type (params.map mkLevelParam)
-    else pure (.error "the target's universe parameters differ in number from the statement's")
-  let .error e := inOrder | return .ok ()
+    (type : Expr) (hint : Option (List Level)) (tk : IO.CancelToken) (seconds : Nat) : IO Binding := do
+  let inOrder := params.map mkLevelParam
+  let undecided := Binding.undecided s!"the kernel had not bound the target to the statement within {seconds} s"
+  let arity := actual.levelParams.length
+  let mut tried : Array (List Level) := #[]
+  -- Why the statement's universes in order fail, and why the last levels tried did.
+  let mut first : Option String := none
+  let mut last : Option String := none
+  for levels in hint.toList ++ [inOrder] do
+    if levels.length != arity || tried.contains levels then continue
+    if ← tk.isSet then return undecided
+    tried := tried.push levels
+    match ← bind env target params type levels tk with
+    | .ok () => return .bound
+    | .error e => last := some e; if levels == inOrder then first := some e
+  let refused (last : Option String) : Binding := match first, last with
+    | some e, _ => .refused e
+    | none, some e => .refused s!"the target's universe parameters differ in number from the statement's, and \
+      it proves the statement at none of the levels tried: {e}"
+    | none, none => .refused "the target's universe parameters differ in number from the statement's, and no \
+      levels are found for some of them"
   let found := ((matchLevels actual.type type).run ({}, 100000)).2.1
-  let some levels := actual.levelParams.mapM found.find? | return .error e
-  return match ← bind env target params type levels with
-    | .ok () => .ok ()
-    | .error _ => .error e
+  let choices := actual.levelParams.map fun p =>
+    inOrder.foldl (fun levels l => if levels.contains l then levels else levels.push l) (found.getD p #[])
+  if choices.any (·.isEmpty) then return refused last
+  let sizes := choices.map (·.size)
+  let mut searched := 0
+  for sum in [0:sizes.foldl (· + · - 1) 0 + 1] do
+    for positions in positionsSummingTo sizes sum do
+      if searched == maxLevelTries then return refused last
+      let levels := (choices.zip positions).map fun (c, i) => c[i]!
+      if tried.contains levels then continue
+      if ← tk.isSet then return undecided
+      searched := searched + 1
+      match ← bind env target params type levels tk with
+      | .ok () => return .bound
+      | .error e => last := some e
+  return if ← tk.isSet then undecided else refused last
+
+/-- A level as `--export-terms` writes it in a challenge (`encodeLevel`). -/
+partial def decodeLevel : Json → Option Level
+  | .arr #[.str "zero"] => some .zero
+  | .arr #[.str "succ", l] => (decodeLevel l).map .succ
+  | .arr #[.str "max", a, b] => return .max (← decodeLevel a) (← decodeLevel b)
+  | .arr #[.str "imax", a, b] => return .imax (← decodeLevel a) (← decodeLevel b)
+  | .arr #[.str "param", .str n] => some (.param (.mkSimple n))
+  | _ => none
+
+/-- The levels Leaner bound the target at, from the export's challenge (`instance`), if it has them. -/
+def challengeLevels (path : System.FilePath) : IO (Option (List Level)) := do
+  let .ok text ← (IO.FS.readFile path).toBaseIO | return none
+  let .ok j := Json.parse text | return none
+  let .ok (.arr levels) := j.getObjVal? "instance" | return none
+  return levels.toList.mapM decodeLevel
+
+/-- A token set `seconds` from now, by a task that ends once cancelled (at once for 0). -/
+def deadline (seconds : Nat) : IO (IO.CancelToken × Task (Except IO.Error Unit)) := do
+  let tk ← IO.CancelToken.new
+  if seconds == 0 then tk.set
+  let start ← IO.monoMsNow
+  let timer ← IO.asTask (prio := .dedicated) do
+    while !(← IO.checkCanceled) do
+      if (← IO.monoMsNow) - start ≥ seconds * 1000 then
+        tk.set
+        return
+      IO.sleep 50
+  return (tk, timer)
 
 /-- Kuhn's augmenting path from the export `f` along `edges` (for each export, the rows it may be paired with):
 whether `f` was paired, with `seen` (the rows this search visited, marked `stamp`) and `exportOf` (each row's
@@ -218,6 +304,7 @@ def main (args : List String) : IO UInt32 := do
     | none => pure none
     | some rows => some <$> readRows rows
   let rows : Array Row := rows?.getD #[]
+  let seconds := ((← IO.getEnv "STOCK_REPLAY_ROW_SECONDS").bind String.toNat?).getD 120
   let mut rowsNamed : Std.HashMap String (Array Nat) := {}
   for r in [0:rows.size] do
     let name := safeFileName rows[r]!.id
@@ -234,7 +321,8 @@ def main (args : List String) : IO UInt32 := do
   let mut replayErrors : Array (Option String) := #[]
   let mut proves : Array (Array Nat) := #[]
   let mut notElaborated : Array (Array Nat) := #[]
-  let mut errors : Array (Array (Nat × String)) := #[]
+  -- The rows each export fails on, with why, and whether undecided.
+  let mut errors : Array (Array (Nat × String × Bool)) := #[]
   let mut constants := 0
   let start ← IO.monoMsNow
   for (file, named) in checks do
@@ -249,6 +337,7 @@ def main (args : List String) : IO UInt32 := do
     let mut proved := #[]
     let mut unelaborated := #[]
     let mut failed := #[]
+    let hint ← challengeLevels (dir / (file ++ ".challenge.json"))
     match ← (kenv.replay added).toBaseIO with
     | .error e => replayErrors := replayErrors.push (some s!"replay: {e}")
     | .ok replayed =>
@@ -256,15 +345,19 @@ def main (args : List String) : IO UInt32 := do
       for r in named do
         let row := rows[r]!
         let some (.thmInfo actual) := replayed.find? row.target
-          | failed := failed.push (r, "the target is not a theorem of the export"); continue
+          | failed := failed.push (r, "the target is not a theorem of the export", false); continue
         if !statements.contains r then
           statements := statements.insert r (← statementOf env row.header row.statement)
         match statements.getD r (.error "") with
         | .error _ => unelaborated := unelaborated.push r
         | .ok (params, type) =>
-          match ← bindStatement replayed row.target actual params type with
-          | .ok () => proved := proved.push r
-          | .error e => failed := failed.push (r, e)
+          let (tk, timer) ← deadline seconds
+          let binding ← bindStatement replayed row.target actual params type hint tk seconds
+          IO.cancel timer
+          match binding with
+          | .bound => proved := proved.push r
+          | .refused e => failed := failed.push (r, e, false)
+          | .undecided e => failed := failed.push (r, e, true)
     proves := proves.push proved
     notElaborated := notElaborated.push unelaborated
     errors := errors.push failed
@@ -278,6 +371,7 @@ def main (args : List String) : IO UInt32 := do
   let exportOf := extendPairing leftOver bound₁
   let paired := rowOf checks.size exportOf
   let mut refused := 0
+  let mut undecided := 0
   let mut bound := 0
   let mut unbound := 0
   for f in [0:checks.size] do
@@ -300,16 +394,19 @@ def main (args : List String) : IO UInt32 := do
       | .ok _ => report "unbound" "the statement does not elaborate" r
     else
       -- A row left over is one this export fails on; with none, the rows it is named for are paired with other exports.
-      refused := refused + 1
       match errors[f]!.find? (exportOf[·.1]!.isNone) with
-      | some (r, e) => report "error" e r
-      | none => report "error" s!"the {named.size} rows it is named for are paired with other exports of their id" none
+      | some (r, e, true) => undecided := undecided + 1; report "undecided" e r
+      | some (r, e, false) => refused := refused + 1; report "error" e r
+      | none =>
+        refused := refused + 1
+        report "error" s!"the {named.size} rows it is named for are paired with other exports of their id" none
   let named : List (String × Json) := match rows? with
     | none => []
     | some rows => [("rows", toJson rows.size), ("rows_without_export", toJson (rows.size - bound - unbound)),
         ("exports_without_row", toJson (exports.size - checks.size))]
   IO.println (Json.mkObj ([("files", toJson checks.size), ("constants", toJson constants),
-    ("bound", toJson bound), ("unbound", toJson unbound), ("refused", toJson refused)] ++ named ++
+    ("bound", toJson bound), ("unbound", toJson unbound), ("refused", toJson refused),
+    ("undecided", toJson undecided)] ++ named ++
     [("ms", toJson ((← IO.monoMsNow) - start))])).compress
   if checks.isEmpty then
     if exports.isEmpty then
@@ -317,4 +414,4 @@ def main (args : List String) : IO UInt32 := do
     else
       IO.eprintln s!"{dir} holds {exports.size} exports, and none is named for a row of {args[1]!}: nothing was checked"
     return 1
-  return if refused == 0 then 0 else 1
+  return if refused == 0 && undecided == 0 then 0 else 1

@@ -219,6 +219,8 @@ case "${LEANER_LTO:-thin-cxx}" in
 esac
 if [[ -n ${LEANER_PGO_PROFILE:-} ]]; then
   [[ -f $LEANER_PGO_PROFILE ]] || die_usage "LEANER_PGO_PROFILE is not a file: $LEANER_PGO_PROFILE"
+  # The compiler reads it from each object's build directory: a path relative to here named nothing there (B913).
+  LEANER_PGO_PROFILE=$(cd "$(dirname "$LEANER_PGO_PROFILE")" && pwd -P)/$(basename "$LEANER_PGO_PROFILE")
 fi
 case "${LEANER_PGO:-auto}" in
   auto|off) ;;
@@ -522,7 +524,9 @@ for grp in manifest["groups"]:
                 raise SystemExit(
                     f"multiple overrides match {ver} for {rel} in group {grp['id']}"
                 )
-            selected_overrides[rel] = ov["patch"]
+            # `"absent": true`: the file is not in those versions, so its section is not applied (an upstream file
+            # that exists only in newer releases, such as v4.35.0's runtime/mimalloc.cpp).
+            selected_overrides[rel] = None if ov.get("absent") else ov["patch"]
 
     expected_files = list(grp["files"])
     for rel in expected_files:
@@ -531,6 +535,14 @@ for grp in manifest["groups"]:
 
     patch_chunks = []
     for rel in order:
+        if rel in selected_overrides and selected_overrides[rel] is None:
+            # dry-run reads upstream's tree from the mirror; apply finds it unpacked in the version's directory.
+            present = (subprocess.run(["git", "-C", cache_git, "cat-file", "-e", f"refs/tags/{ver}:{rel}"],
+                                      capture_output=True).returncode == 0 if mode == "dry-run"
+                       else os.path.exists(os.path.join(ver_dir, rel)))
+            if present:
+                raise SystemExit(f"{grp['id']} marks {rel} absent for {ver}, but upstream {ver} has it")
+            continue
         if rel in selected_overrides:
             ov_path = os.path.join(patches_dir, selected_overrides[rel])
             with open(ov_path, encoding="utf-8") as f:
@@ -549,7 +561,7 @@ if mode == "dry-run":
     print(f"    patches: {len(resolved_groups)} groups validated, {ov_count} version override(s)")
     for gid, gname, ovs, _ in resolved_groups:
         if ovs:
-            ov_list = ", ".join(f"{k} -> {v}" for k, v in sorted(ovs.items()))
+            ov_list = ", ".join(f"{k} -> {v or 'absent'}" for k, v in sorted(ovs.items()))
             print(f"      {gid} ({gname}): {ov_list}")
     import tempfile
     failures = []

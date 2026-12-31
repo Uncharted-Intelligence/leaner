@@ -294,7 +294,7 @@ index 512ba0f..40a6d13 100644
          setEnv env
          return
 diff --git a/src/Lean/CoreM.lean b/src/Lean/CoreM.lean
-index ce7c637..0afda37 100644
+index ce7c637..294ba67 100644
 --- a/src/Lean/CoreM.lean
 +++ b/src/Lean/CoreM.lean
 @@ -2,6 +2,7 @@
@@ -305,7 +305,7 @@ index ce7c637..0afda37 100644
  -/
  module
  
-@@ -15,6 +16,244 @@ import Lean.Compiler.NoncomputableAttr
+@@ -15,6 +16,324 @@ import Lean.Compiler.NoncomputableAttr
  public section
  
  namespace Lean
@@ -482,6 +482,64 @@ index ce7c637..0afda37 100644
 +@[extern "lean_turbo_swap_kernel_heartbeats"]
 +opaque swapKernelHeartbeats (n : USize) : BaseIO USize
 +
++@[extern "lean_turbo_info_trees_left_out"] opaque infoTreesLeftOutNative : BaseIO Bool
++@[extern "lean_turbo_swap_info_trees_left_out"] opaque swapInfoTreesLeftOutNative (leftOut : Bool) : BaseIO Bool
++
++/-- Whether the checker leaves out, in the text that this thread elaborates, the info trees that `lean` has there. It
++leaves them out from the start, for speed, except where the text, or the trusted header it follows, names what reads
++them for a verdict (`Lean.Turbo.readsInfoTrees`), or where the linters run, which read them. Where it leaves them out,
++their bookkeeping is done without them where it decides a verdict: a tactic drops the goals it solved, as `lean`'s does
++where it records the tactic's info (`Elab.Tactic.withTacticInfoContext`, B939), and a theorem's proof has none, where
++the task in which `lean` elaborates it would start with them (`elabMutualDef`, B937); where it keeps them and code
++turned them off, a tactic keeps the goals it solved, as `lean`'s does without them, and a theorem's proof has them
++again, as in that task. Where `lean`'s own code turns them off around tactics of the text, in the documentation's code
++suggesters, the checker leaves none out (`withInfoTreesNotLeftOut`, B972). The checker sets it for the length of each
++text it elaborates, a candidate's (`Lean.Turbo.runText`), a proof's (`checkProofOfMentioned`), a tactic server's step
++(`Engine.runCmdM`) or a trusted statement (`expectedType`, B961), on the thread that elaborates it, each thread having
++its own: one process elaborates texts on several threads at once, as a batch's trusted headers before its workers fork
++(`--warm-contexts`, B943). A task made by `Core.wrapAsync` (`asTask`, `TacticM.par`, a theorem's proof) or
++`Command.wrapAsync` runs with the flag of the thread that made it (`withInfoTreesLeftOutOf`, B962, B966), and so does
++one that code starts by hand with `IO.asTask`, `IO.mapTask` or `IO.bindTask` where the thread that starts it has the
++flag set or belongs to an elaboration that logs its charges (`runtime/io.cpp`, B978); elsewhere such a task runs with
++the flag of the thread that runs it, as in Lean (B987). One started with `Task.spawn`, `Task.map` or `Task.bind`, of a
++pure function that runs a monad by hand, has the flag of the thread that made it where tasks run on that thread, as in a
++pool's workers, but has it unset where they run on another (`--mt-workers`, `--mode inline`, the resident checker's
++`--mt-worker`, the tactic server, a batch's trusted headers and statements with `--warm-contexts`), and there its
++tactics keep the goals they solved where `lean`'s drop them (B968, B976, B987). Elsewhere, in Leaner's `lean`, `lake`
++and language server, nothing sets it, and Lean's info trees are as stock's (B951). The bootstrap compiler, which
++interprets this module, has none. -/
++@[inline] def infoTreesLeftOut : BaseIO Bool :=
++  if Internal.isStage0 () then pure false else infoTreesLeftOutNative
++
++/-- Sets `infoTreesLeftOut` for this thread to `leftOut`, and returns what it was. -/
++@[inline] def swapInfoTreesLeftOut (leftOut : Bool) : BaseIO Bool :=
++  if Internal.isStage0 () then pure false else swapInfoTreesLeftOutNative leftOut
++
++/-- `act`, the code of a task, with this thread's `infoTreesLeftOut` set to `leftOut`, that of the thread that made the
++task, and put back after (`Core.wrapAsync`). In `lean`, the task's copy of the state has the info trees where the
++code that made it has them, and its tactics drop and keep the goals they solved as that code's do; on another thread,
++whose flag is unset, the checker's tactics kept the goals that `lean`'s drop where the checker left the trees out of the
++text (B962). Where the flag is already `leftOut`, as on the thread that made the task or everywhere in Leaner's `lean`,
++it runs `act` alone. -/
++@[inline] def withInfoTreesLeftOutOf {ε α : Type} (leftOut : Bool) (act : EIO ε α) : EIO ε α := do
++  if (← infoTreesLeftOut) == leftOut then
++    act
++  else
++    let saved ← swapInfoTreesLeftOut leftOut
++    try act finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
++
++/-- `x` with this thread's `infoTreesLeftOut` unset, and put back after: where `lean`'s own code turns its info trees off
++around code that can run tactics of the text, the code suggesters of documentation (`Lean.Doc.elabInline`, `elabBlock`).
++There `lean` has no info trees, so the checker leaves none out, and the tactics that run there keep the goals they
++solved, as `lean`'s do (B972). Where the flag is unset, as everywhere in Leaner's `lean`, it runs `x` alone. -/
++def withInfoTreesNotLeftOut {m : Type → Type} [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] {α : Type}
++    (x : m α) : m α := do
++  if (← (infoTreesLeftOut : BaseIO Bool)) then
++    let saved ← (swapInfoTreesLeftOut false : BaseIO Bool)
++    try x finally discard (swapInfoTreesLeftOut saved : BaseIO Bool)
++  else
++    x
++
 +/-- `x` with this thread's kernel heartbeat count started at 0, and put back after: where `lean` starts a task, for a
 +command or a theorem's proof, whose count starts at 0, and the checker runs its code on this thread. The kernel's
 +checks that `lean` makes in such a task (`Lean.Turbo.checkedAtOnce`) then count on from where they count in `lean`
@@ -526,6 +584,7 @@ index ce7c637..0afda37 100644
 +@[extern "lean_turbo_note_charge"] opaque noteCharge : UInt64 → UInt64 → BaseIO Unit
 +@[extern "lean_turbo_note_overflow"] opaque noteOverflowAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
 +@[extern "lean_turbo_note_near"] opaque noteNearAt : UInt64 → BaseIO Unit
++@[extern "lean_turbo_note_estimates"] opaque noteEstimatesAt : UInt64 → UInt64 → UInt64 → BaseIO Unit
 +
 +/-- Charges `heartbeats` for work done elsewhere, as `IO.addHeartbeats` does, and logs the charge if the log is on. -/
 +def charge (heartbeats : Nat) : BaseIO Unit := do
@@ -543,14 +602,62 @@ index ce7c637..0afda37 100644
 +elaborator's heartbeat limit (`maxHeartbeats`), in the scope that began at the count `init`, when a charge was made
 +since then: a charge can stand for less work than doing it here takes, so the checker elaborates the candidate again
 +doing the work, and that elaboration decides (B371). A typeclass search's own limit (`synthInstance.maxHeartbeats`) is
-+watched so only when it is set, not at its default (B374, `docs/performance.md`). -/
++watched so only when it is set, not at its default (B374, `docs/performance.md`; see `noteEstimates`). -/
 +def noteNear (init : Nat) : BaseIO Unit :=
 +  noteNearAt init.toUInt64
++
++/-- Notes, as `noteNear` does, that the count `now` passed half a typeclass search's limit `max` at its default, if
++steps that native code took since the count `init` are charged so much that the count would be past the limit did Lean
++count half as much again for each: what they are charged is an estimate. -/
++def noteEstimates (init now max : Nat) : BaseIO Unit :=
++  noteEstimatesAt init.toUInt64 now.toUInt64 max.toUInt64
++
++/-- Notes that the run goes on from a state with the name generator `ngen`, of another run with the same beginning. What
++that run knew there of its variables holds for this one too, but not what it read of them later, nor what it knew of
++later ones, whose names this run gives to others (`Lean.Meta.noteDeclRead`). Counts no heartbeats. -/
++@[extern "lean_turbo_note_resumed"] opaque noteResumed (ngen : @& NameGenerator) : BaseIO Unit
++@[extern "lean_turbo_note_resumable"] opaque noteResumableNative (ngen : @& NameGenerator) : BaseIO Unit
++/-- Notes that the run is in a state with the name generator `ngen`, which another run may go on from (`noteResumed`).
++Counts no heartbeats. -/
++@[inline] def noteResumable (ngen : NameGenerator) : BaseIO Unit := do
++  unless Internal.isStage0 () do noteResumableNative ngen
++
++/-- Registers `forget`, which empties memos that can hold an environment or what it imported. It runs before imported
++files are unmapped (`Environment.freeRegions`, `withImportModules`), at any time and on any thread: dropped later, what
++the memos hold would be read from freed memory (B844). For `builtin_initialize`. -/
++@[extern "lean_turbo_before_regions_freed"] opaque beforeRegionsFreed (forget : BaseIO Unit) : BaseIO Unit
 +end Turbo
  register_builtin_option diagnostics : Bool := {
    defValue := false
    descr    := "collect diagnostic information"
-@@ -386,10 +625,16 @@ structure SavedState extends State where
+@@ -351,11 +670,18 @@ instance : Elab.MonadInfoTree CoreM where
+ @[inline] def modifyInstLevelValueCache (f : InstantiateLevelCache → InstantiateLevelCache) : CoreM Unit :=
+   modifyCache fun ⟨c₁, c₂⟩ => ⟨c₁, f c₂⟩
+ 
++/-- Notes for native code that answers for Lean, and charges what Lean would count (`library/copy_counts.h`), that the
++run with the state `s` is to keep the type of the constant `c`, or its value, at the universes `us`, in place of that at
++others. -/
++@[extern "lean_turbo_note_instance"]
++private opaque noteInstance (s : @& IO.Ref State) (c : @& Name) (us : @& List Level) (value : Bool) : BaseIO Unit
++
+ def instantiateTypeLevelParams (c : ConstantVal) (us : List Level) : CoreM Expr := do
+   if let some (us', r) := (← get).cache.instLevelType.find? c.name then
+     if us == us' then
+       return r
+   let r := c.instantiateTypeLevelParams us
++  fun _ s => noteInstance s c.name us (value := false)
+   modifyInstLevelTypeCache fun s => s.insert c.name (us, r)
+   return r
+ 
+@@ -366,6 +692,7 @@ def instantiateValueLevelParams (c : ConstantInfo) (us : List Level) (allowOpaqu
+   unless c.hasValue (allowOpaque := allowOpaque) do
+     throwError "Not a definition or theorem: {.ofConstName c.name}"
+   let r := c.instantiateValueLevelParams! us (allowOpaque := allowOpaque)
++  fun _ s => noteInstance s c.name us (value := true)
+   modifyInstLevelValueCache fun s => s.insert c.name (us, r)
+   return r
+ 
+@@ -386,10 +713,18 @@ structure SavedState extends State where
    passedHeartbeats : Nat
  deriving Nonempty
  
@@ -563,22 +670,32 @@ index ce7c637..0afda37 100644
  
 +def saveState : CoreM SavedState := do
 +  Turbo.noteSavedState
-+  saveStateUncounted
++  let s ← saveStateUncounted
++  Turbo.noteResumable s.ngen
++  return s
 +
  /--
  Incremental reuse primitive: if `reusableResult?` is `none`, runs `act` and returns its result
  together with the saved monadic state after `act` including the heartbeats used by it. If
-@@ -408,7 +653,8 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
+@@ -408,13 +743,16 @@ itself after calling `act` as well as by reuse-handling code such as the one sup
      (act : CoreM α) : CoreM (α × SavedState) := do
    if let some (val, state) := reusableResult? then
      set state.toState
 -    IO.addHeartbeats state.passedHeartbeats
 +    -- Leaner: a recorded charge (`Turbo.charge`): the work it stands for is not done here.
 +    Turbo.charge state.passedHeartbeats
++    Turbo.noteResumed state.ngen
      return (val, state)
  
    let startHeartbeats ← IO.getNumHeartbeats
-@@ -478,6 +724,8 @@ heartbeat tracking (e.g. `SynthInstance`).
+   let a ← act
+   let s ← get
+   let stopHeartbeats ← IO.getNumHeartbeats
++  Turbo.noteResumable s.ngen
+   return (a, { toState := s, passedHeartbeats := stopHeartbeats - startHeartbeats })
+ 
+ /-- Restore backtrackable parts of the state. -/
+@@ -478,6 +816,8 @@ heartbeat tracking (e.g. `SynthInstance`).
    if let some tk := (← read).cancelTk? then
      if (← tk.isSet) then
        throwInterruptException
@@ -587,22 +704,42 @@ index ce7c637..0afda37 100644
  
  /-- withIncRecDepth for a monad `m` such that `[MonadControlT CoreM n]`.
  Also checks for cancellation, so that recursive elaboration functions
-@@ -502,7 +750,14 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
+@@ -502,7 +842,17 @@ def checkMaxHeartbeatsCore (moduleName : String) (optionName : Name) (max : Nat)
    unless max == 0 do
      let numHeartbeats ← IO.getNumHeartbeats
      if numHeartbeats - (← read).initHeartbeats > max then
 +      -- Leaner: whether recorded charges alone made the limit overflow, for the checker (`Turbo.noteOverflow`).
 +      Turbo.noteOverflow (← read).initHeartbeats numHeartbeats max
        throwMaxHeartbeat (.mkSimple moduleName) optionName max
-+    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max && (optionName == `maxHeartbeats ||
-+        optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000) then
++    else if 2 * (numHeartbeats - (← read).initHeartbeats) > max then
 +      -- Leaner: past half the elaborator's limit, or a typeclass limit set away from its default (20000), whether
-+      -- recorded charges stand, for the checker (`Turbo.noteNear`).
-+      Turbo.noteNear (← read).initHeartbeats
++      -- recorded charges stand, for the checker (`Turbo.noteNear`), and at that default, whether estimates do that
++      -- could hide an overflow (`Turbo.noteEstimates`).
++      if optionName == `maxHeartbeats || optionName == `synthInstance.maxHeartbeats && max != 20000 * 1000 then
++        Turbo.noteNear (← read).initHeartbeats
++      else if optionName == `synthInstance.maxHeartbeats then
++        Turbo.noteEstimates (← read).initHeartbeats numHeartbeats max
  
  def checkMaxHeartbeats (moduleName : String) : CoreM Unit := do
    checkMaxHeartbeatsCore moduleName `maxHeartbeats (← read).maxHeartbeats
-@@ -743,7 +998,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
+@@ -584,12 +934,14 @@ def wrapAsync {α : Type} (act : α → CoreM β) (cancelTk? : Option IO.CancelT
+   let ctx ← read
+   let ctx := { ctx with cancelTk? }
+   let heartbeats := (← IO.getNumHeartbeats) - ctx.initHeartbeats
+-  return fun a => withCurrHeartbeats (do
++  -- Leaner: the task runs with this thread's `infoTreesLeftOut` (B962).
++  let leftOut ← Turbo.infoTreesLeftOut
++  return fun a => Turbo.withInfoTreesLeftOutOf leftOut (withCurrHeartbeats (do
+       -- include heartbeats since start of elaboration in new thread as well such that forking off
+       -- an action doesn't suddenly allow it to succeed from a lower heartbeat count
+       IO.addHeartbeats heartbeats
+       act a : CoreM _)
+-    |>.run' ctx st
++    |>.run' ctx st)
+ 
+ /-- Option for capturing output to stderr during elaboration. -/
+ register_builtin_option stderrAsMessages : Bool := {
+@@ -743,7 +1095,9 @@ private def compileDeclsImpl (declNames : Array Name) : CoreM Unit := do
  -- `ref?` is used for error reporting if available
  def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
    let env ← getEnv
@@ -613,7 +750,7 @@ index ce7c637..0afda37 100644
      let _ ← traceBlock "compiler env" (← getEnv).checked
      doCompile
      return
-@@ -757,6 +1014,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
+@@ -757,6 +1111,12 @@ def compileDecls (decls : Array Name) (logErrors := true) : CoreM Unit := do
        doCompile
      finally
        res.commitChecked (← getEnv)
@@ -626,8 +763,36 @@ index ce7c637..0afda37 100644
    let t ← BaseIO.mapTask checkAct env.checked
    -- Do not display reporting range; most uses of `addDecl` are for registering auxiliary decls
    -- users should not worry about and other callers can add a separate task with ranges
+@@ -858,9 +1218,26 @@ def logMessageKind (kind : Name) : CoreM Bool := do
+     modify fun s => { s with messages.loggedKinds := s.messages.loggedKinds.insert kind }
+     return true
+ 
++/-- Leaner: `opts` without the options of a checked run (`synthInstance.sharedScope`,
++`synthInstance.sharedDefEqWorkAdmission`, `synthInstance.stuckMemo`), which take answers from elsewhere and charge
++estimates for them: as `lean` has them. `opts` itself where it holds none of them, as in `lean`: erasing an option
++makes the options again, and every object made counts as a heartbeat. -/
++def _root_.Lean.Options.withoutSharing (opts : Options) : Options :=
++  let erase (o : Options) (k : Name) : Options := if o.contains k then o.erase k else o
++  erase (erase (erase opts Options.sharedScopeName) `synthInstance.sharedDefEqWorkAdmission) `synthInstance.stuckMemo
++
++-- Leaner: a constant's realizations (equation lemmas, splitters, functional induction) run under the options of its
++-- declaration without those of a checked run (`Options.withoutSharing`), so that they count heartbeats as `lean` does.
++-- What one realizes is kept for the process, a failure included, and a command elaborated again doing the work
++-- (`Lean.Turbo`'s near-limit rule) does not realize it again: the second elaboration took a failure that estimates in
++-- the declaration's limit had made (B863, B864). Erasing them is no work of `lean`'s: not counted as heartbeats.
+ @[inherit_doc Environment.enableRealizationsForConst]
+ def enableRealizationsForConst (n : Name) : CoreM Unit := do
+-  let env ← (← getEnv).enableRealizationsForConst (← getOptions) n
++  let opts ← getOptions
++  let heartbeats ← IO.getNumHeartbeats
++  let opts := opts.withoutSharing
++  IO.setNumHeartbeats heartbeats
++  let env ← (← getEnv).enableRealizationsForConst opts n
+   setEnv env
+ 
+ private def mapErrorImp (x : CoreM α) (f : MessageData → MessageData) : CoreM α := do
 diff --git a/src/Lean/Elab/Command.lean b/src/Lean/Elab/Command.lean
-index d1bb776..17656a3 100644
+index d1bb776..9b00326 100644
 --- a/src/Lean/Elab/Command.lean
 +++ b/src/Lean/Elab/Command.lean
 @@ -2,6 +2,7 @@
@@ -638,7 +803,7 @@ index d1bb776..17656a3 100644
  -/
  module
  
-@@ -156,6 +157,22 @@ builtin_initialize moduleLintersRef : IO.Ref (Array ModuleLinter) ← IO.mkRef #
+@@ -156,6 +157,32 @@ builtin_initialize moduleLintersRef : IO.Ref (Array ModuleLinter) ← IO.mkRef #
  builtin_initialize statefulLintersRef : IO.Ref (Array StatefulLinterEntry) ← IO.mkRef #[]
  builtin_initialize registerTraceClass `Elab.lint
  
@@ -658,10 +823,31 @@ index d1bb776..17656a3 100644
 +    statefulLintersRef.set statefulLinters
 +  | none => Turbo.firstLinters.set (some (← lintersRef.get, ← moduleLintersRef.get, ← statefulLintersRef.get))
 +
++/-- Leaner: what puts the linter registries back as they are now, for a checker that elaborates a command again. -/
++def Turbo.keepLinters : IO (IO Unit) := do
++  let linters ← lintersRef.get
++  let moduleLinters ← moduleLintersRef.get
++  let statefulLinters ← statefulLintersRef.get
++  return do
++    lintersRef.set linters
++    moduleLintersRef.set moduleLinters
++    statefulLintersRef.set statefulLinters
++
  def addLinter (l : Linter) : IO Unit := do
    let ls ← lintersRef.get
    lintersRef.set (ls.push l)
-@@ -531,11 +548,94 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
+@@ -482,7 +509,9 @@ def wrapAsync {α β : Type} (act : α → CommandElabM β) (cancelTk? : Option
+   setDeclNGen parentDeclNGen
+   let st ← get
+   let st := { st with auxDeclNGen := childDeclNGen, ngen := childNGen }
+-  return (act · |>.run ctx |>.run' st)
++  -- Leaner: the task runs with this thread's `infoTreesLeftOut`, as one made by `Core.wrapAsync` does (B962, B966).
++  let leftOut ← Turbo.infoTreesLeftOut
++  return fun a => Turbo.withInfoTreesLeftOutOf leftOut (act a |>.run ctx |>.run' st)
+ 
+ open Language in
+ @[inherit_doc Core.wrapAsyncAsSnapshot]
+@@ -531,11 +560,112 @@ def wrapAsyncAsSnapshot {α : Type} (act : α → CommandElabM Unit) (cancelTk?
  def logSnapshotTask (task : Language.SnapshotTask Language.SnapshotTree) : CommandElabM Unit :=
    modify fun s => { s with snapshotTasks := s.snapshotTasks.push task }
  
@@ -697,6 +883,24 @@ index d1bb776..17656a3 100644
 +  let tree : Language.SnapshotTree := .mk { diagnostics := .empty } ((← get).snapshotTasks ++ (← Turbo.snapTasks))
 +  return (← Turbo.endedMessages tree).markAllReported
 +
++/-- Leaner: `Turbo.inOrderAsync`. `s.substituteLazy`, as a task that has already ended where every lazy assignment has:
++`s` itself when there is none, or the substitution computed on this thread, its allocations not charged as heartbeats,
++as they are not on `lean`'s main thread, which leaves it to a task. `substituteLazy` spawns a task in either case
++(`Task.mapList` without `sync` spawns one even for no tasks), and `Turbo.waitEnded`, which cannot block on it, slept a
++millisecond or more before it saw it end, twice for each command of a whole file (B485). -/
++private def Turbo.substituteLazyNow (s : InfoState) : BaseIO (Task InfoState) := do
++  if s.lazyAssignment.isEmpty then return .pure s
++  unless ← s.lazyAssignment.toList.allM fun (_, t) => IO.hasFinished t do return s.substituteLazy
++  let heartbeats ← IO.getNumHeartbeats
++  -- Through a reference, so that the substitution is made before the count is put back.
++  let ref ← IO.mkRef s
++  ref.modify fun s => { s with
++    trees := s.trees.map (·.substitute <| s.lazyAssignment.map (·.get))
++    lazyAssignment := {} }
++  let s ← ref.get
++  IO.setNumHeartbeats heartbeats
++  return .pure s
++
 +/-- Leaner: `Turbo.inOrderAsync`. Runs `act`, a linter task of `wrapAsyncAsSnapshot` with its own cancellation token
 +`cancelTk`, as `lean` makes it, at once on the command's info state with its holes filled, as `lean` runs it; logs
 +its tree, with that token, as the command's snapshot task, as `lean` logs the task; and puts back the thread's
@@ -704,7 +908,7 @@ index d1bb776..17656a3 100644
 +private def Turbo.runLinterTask (act : InfoState → BaseIO Language.SnapshotTree) (cancelTk : IO.CancelToken) :
 +    CommandElabM Unit := do
 +  -- Until the check's deadline or cancellation (`Turbo.waitEnded`).
-+  let infoSt := (← getInfoState).substituteLazy
++  let infoSt ← Turbo.substituteLazyNow (← getInfoState)
 +  unless ← Turbo.waitEnded infoSt do throwInterruptException
 +  let infoSt := infoSt.get
 +  let heartbeats ← IO.getNumHeartbeats
@@ -757,7 +961,7 @@ index d1bb776..17656a3 100644
      withoutModifyingEnv do
        runLinters stx (codeQualityEntriesPromise? := lintersCodeQualityEntriesPromise)
        if Parser.isTerminalCommand stx then
-@@ -587,13 +687,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
+@@ -587,13 +717,46 @@ def runLintersAsync (stx : Syntax) (cmds : Array Syntax) : CommandElabM Unit :=
        |>.insert infoHole (lintersInfoPromise.resultD default)
    }
  
@@ -805,7 +1009,7 @@ index d1bb776..17656a3 100644
      let postSt ← withoutModifyingEnv <|
        runStatefulLinters stx prev (codeQualityEntriesPromise? := statefulLintersCodeQualityEntriesPromise)
      modify fun s => { s with
-@@ -711,6 +844,14 @@ instance : MonadRecDepth CommandElabM where
+@@ -711,6 +874,14 @@ instance : MonadRecDepth CommandElabM where
  
  builtin_initialize registerTraceClass `Elab.command
  
@@ -820,7 +1024,7 @@ index d1bb776..17656a3 100644
  open Language in
  /-- Snapshot after macro expansion of a command. -/
  structure MacroExpandedSnapshot extends Snapshot where
-@@ -786,6 +927,13 @@ where go := do
+@@ -786,6 +957,13 @@ where go := do
                      { stx? := some cmd, task := cmdPromise.resultD default, cancelTk? }) cmdPromises cmds
                    : MacroExpandedSnapshot
                  }
@@ -834,7 +1038,7 @@ index d1bb776..17656a3 100644
                  -- After the first command whose syntax tree changed, we must disable
                  -- incremental reuse
                  let mut reusedCmds := true
-@@ -877,6 +1025,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
+@@ -877,6 +1055,33 @@ private partial def recordUsedSyntaxKinds (stx : Syntax) : CommandElabM Unit :=
        recordExtraModUseFromDecl (isMeta := true) k
    stx.forArgsM recordUsedSyntaxKinds
  
@@ -868,7 +1072,7 @@ index d1bb776..17656a3 100644
  /--
  `elabCommand` wrapper that should be used for the initial invocation, not for recursive calls after
  macro expansion etc.
-@@ -887,14 +1062,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -887,14 +1092,19 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
    -- initialize quotation context using hash of input string
    let ss? := stx.getSubstring? (withLeading := false) (withTrailing := false)
    withInitQuotContext (ss?.map (hash ·.toString.trimAscii.copy)) do
@@ -888,7 +1092,7 @@ index d1bb776..17656a3 100644
      -- This call could be placed at a prior point in this function except that it
      -- would then record uses of `#guard_msgs` before that elaborator is run, which
      -- would increase noise in related tests. Thus all other things being equal, we
-@@ -904,6 +1084,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
+@@ -904,6 +1114,28 @@ def elabCommandTopLevel (stx : Syntax) (cmds : Array Syntax := #[]) : CommandEla
      -- be the caller of this function and add new messages and info trees
      if let some snap := (← read).snap? then
        snap.new.resolve default
@@ -911,13 +1115,13 @@ index d1bb776..17656a3 100644
 +        -- Until the check's deadline or cancellation, which ends the command: a task may never end, such as one
 +        -- that waits for what a later command does (`Turbo.waitEnded`).
 +        unless ← Turbo.waitEnded (← tree.waitAll) do throwInterruptException
-+        let infoState := (← getInfoState).substituteLazy
++        let infoState ← Turbo.substituteLazyNow (← getInfoState)
 +        unless ← Turbo.waitEnded infoState do throwInterruptException
 +        modify fun st => { st with infoState := infoState.get }
  
    -- Run the linters, unless `#guard_msgs` is present, which is special and runs `elabCommandTopLevel` itself,
    -- so it is a "super-top-level" command. This is the only command that does this, so we just special case it here
-@@ -1001,7 +1203,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
+@@ -1001,7 +1233,8 @@ Execute the monadic action `elabFn xs` as a `CommandElabM` monadic action, where
  corresponding to all active scoped variables declared using the `variable` command.
  
  This method is similar to `liftTermElabM`, but it elaborates all scoped variables declared using the `variable`
@@ -927,7 +1131,7 @@ index d1bb776..17656a3 100644
  
  Example:
  ```
-@@ -1020,11 +1223,12 @@ variable (n : Nat)
+@@ -1020,11 +1253,12 @@ variable (n : Nat)
        IO.println s!"{← ppExpr x} : {← ppExpr (← inferType x)}"
  ```
  -/
@@ -942,7 +1146,7 @@ index d1bb776..17656a3 100644
          -- We need to synthesize postponed terms because this is a checkpoint for the auto-bound implicit feature
          -- If we don't use this checkpoint here, then auto-bound implicits in the postponed terms will not be handled correctly.
          Term.synthesizeSyntheticMVarsNoPostponing
-@@ -1034,7 +1238,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1034,7 +1268,9 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
          withReader ({ · with sectionFVars := sectionFVars }) do
            -- We don't want to store messages produced when elaborating `(getVarDecls s)` because they have already been saved when we elaborated the `variable`(s) command.
            -- So, we use `Core.resetMessageLog`.
@@ -953,7 +1157,7 @@ index d1bb776..17656a3 100644
            let xs ← Term.addAutoBoundImplicits xs none
            if xs.all (·.isFVar) then
              Term.withoutAutoBoundImplicit <| elabFn xs
-@@ -1046,6 +1252,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
+@@ -1046,6 +1282,10 @@ def runTermElabM (elabFn : Array Expr → TermElabM α) : CommandElabM α := do
              Meta.withLCtx {} {} <| Meta.forallBoundedTelescope ctxType xs.size fun xs _ =>
                Term.withoutAutoBoundImplicit <| elabFn xs
  
@@ -964,6 +1168,32 @@ index d1bb776..17656a3 100644
  private def liftAttrM {α} (x : AttrM α) : CommandElabM α := do
    liftCoreM x
  
+diff --git a/src/Lean/Elab/DocString.lean b/src/Lean/Elab/DocString.lean
+index e6af048..cf6f704 100644
+--- a/src/Lean/Elab/DocString.lean
++++ b/src/Lean/Elab/DocString.lean
+@@ -1513,7 +1513,9 @@ public partial def elabInline (stx : TSyntax `inline) : DocM (Inline ElabInline)
+         let suggesters ← codeSuggestions
+         let mut suggestions := #[]
+         for suggest in suggesters do
+-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
++          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
++          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
++          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
+           catch | _ => pure ()
+         unless suggestions.isEmpty do
+           let text ← getFileMap
+@@ -1634,7 +1636,9 @@ public partial def elabBlock (stx : TSyntax `block) : DocM (Block ElabInline Ela
+         let suggesters ← codeBlockSuggestions
+         let mut suggestions := #[]
+         for suggest in suggesters do
+-          try suggestions := suggestions ++ (← withEnableInfoTree false <| suggest s)
++          -- Leaner: `lean` has no info trees here, so the checker leaves none out: the tactics that a suggester runs,
++          -- the text's own or the auto-params' of a constant that Lean's elaborate, keep the goals they solved (B972).
++          try suggestions := suggestions ++ (← withEnableInfoTree false <| Turbo.withInfoTreesNotLeftOut <| suggest s)
+           catch | _ => pure ()
+         unless suggestions.isEmpty do
+           let text ← getFileMap
 diff --git a/src/Lean/Elab/GuardMsgs.lean b/src/Lean/Elab/GuardMsgs.lean
 index d5bdd00..330880a 100644
 --- a/src/Lean/Elab/GuardMsgs.lean
@@ -1100,7 +1330,7 @@ index 7b7f039..a474d6c 100644
         trace[Elab.postpone] if succeeded then format "succeeded" else format "not ready yet"
         pure !succeeded
 diff --git a/src/Lean/Elab/Tactic/Basic.lean b/src/Lean/Elab/Tactic/Basic.lean
-index fc1cef6..ad5655d 100644
+index fc1cef6..1c83b7b 100644
 --- a/src/Lean/Elab/Tactic/Basic.lean
 +++ b/src/Lean/Elab/Tactic/Basic.lean
 @@ -2,6 +2,7 @@
@@ -1111,7 +1341,24 @@ index fc1cef6..ad5655d 100644
  -/
  module
  
-@@ -188,6 +189,10 @@ structure EvalTacticFailure where
+@@ -172,7 +173,15 @@ def mkInitialTacticInfo (stx : Syntax) : TacticM (TacticM Info) := do
+   return mkTacticInfo mctxBefore goalsBefore stx
+ 
+ @[inline] def withTacticInfoContext (stx : Syntax) (x : TacticM α) : TacticM α := do
+-  withInfoContext x (← mkInitialTacticInfo stx)
++  let mkInfo ← mkInitialTacticInfo stx
++  -- Leaner: where the checker leaves out the info trees that `lean` has (`Turbo.infoTreesLeftOut`), the tactic drops the
++  -- goals that it solved when it ends, also by an exception, as `mkInfo` drops them where `lean` records its info: code
++  -- that reads the goals after it, as a tactic of the text's own may, finds those that `lean` leaves (B939). Elsewhere,
++  -- as in Leaner's `lean`, it keeps them where the trees are off, as stock's does (B951).
++  if !(← getInfoState).enabled && (← Turbo.infoTreesLeftOut) then
++    try x finally pruneSolvedGoals
++  else
++    withInfoContext x mkInfo
+ 
+ /-!
+ Important: we must define `evalTactic` before we define
+@@ -188,6 +197,22 @@ structure EvalTacticFailure where
    exception : Exception
    state : SavedState
  
@@ -1119,10 +1366,22 @@ index fc1cef6..ad5655d 100644
 +@[inline] private def fallbackIf (more : Bool) (x : TacticM Unit) : TacticM Unit :=
 +  if more then Turbo.asAttempt x else x
 +
++/-- Whether `evalFn`, the elaborator of `stx`, may set the message log itself, rather than restore a saved state, and
++so drop an error logged while it runs, which `lean` would then accept: one that the text under check declared, which
++no one has read, and Mathlib's `says`, which drops the messages of the tactic whose suggestion it reads
++(`withResetServerInfo`). In stop mode it runs as an attempt (B915). An elaborator declared in this module is
++`isBuiltin` too (`KeyedDeclsAttribute`), as are Lean's own, whose declarations an environment that imports only `Init`
++lacks: one the text declared is in the environment and in no imported module. -/
++private def mayDropMessages (evalFn : KeyedDeclsAttribute.AttributeEntry Tactic) (stx : Syntax) : TacticM Bool := do
++  if !(← Turbo.stopMode) then return false
++  if stx.isOfKind `Mathlib.Tactic.Says.says then return true
++  let env ← getEnv
++  return env.contains evalFn.declName && (env.getModuleIdxFor? evalFn.declName).isNone
++
  partial def evalTactic (stx : Syntax) : TacticM Unit := do
    checkSystem "tactic execution"
    profileitM Exception "tactic execution" (decl := stx.getKind) (← getOptions) <|
-@@ -208,8 +213,10 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
+@@ -208,8 +233,10 @@ partial def evalTactic (stx : Syntax) : TacticM Unit := do
          let macros  := macroAttribute.getEntries (← getEnv) stx.getKind
          if evalFns.isEmpty && macros.isEmpty then
            throwErrorAt stx "Tactic `{stx.getKind}` has not been implemented"
@@ -1135,7 +1394,7 @@ index fc1cef6..ad5655d 100644
      | .missing => pure ()
      | _ => throwError m!"Unexpected tactic{indentD stx}"
  where
-@@ -250,13 +257,16 @@ where
+@@ -250,13 +277,16 @@ where
        | [] => eval s evalFns failures
        | m :: ms =>
          try
@@ -1153,7 +1412,7 @@ index fc1cef6..ad5655d 100644
                    let nextMacroScope := (← getThe Core.State).nextMacroScope
                    let traceState ← getTraceState
                    let old? := do
-@@ -283,7 +293,7 @@ where
+@@ -283,7 +313,7 @@ where
                        inner? := none
                        finished := .finished stx' {
                          diagnostics := .empty
@@ -1162,7 +1421,7 @@ index fc1cef6..ad5655d 100644
                          moreSnaps := #[]
                        }
                      }
-@@ -297,6 +307,7 @@ where
+@@ -297,6 +327,7 @@ where
                        -- (access to `raw`: as above)
                        return ⟨old.transformed.raw.stx, (← old.next[0]?)⟩
                    } }) do
@@ -1170,7 +1429,7 @@ index fc1cef6..ad5655d 100644
                      evalTactic stx'
                    return
                evalTactic stx'
-@@ -308,7 +319,7 @@ where
+@@ -308,10 +339,11 @@ where
        | evalFn::evalFns => do
          try
            -- prevent unsupported tactics from accidentally accessing `Term.Context.tacSnap?`
@@ -1178,8 +1437,13 @@ index fc1cef6..ad5655d 100644
 +          fallbackIf (!evalFns.isEmpty) <| Term.withoutTacticIncrementality (!(← isIncrementalElab evalFn.declName)) do
            withReader ({ · with elaborator := evalFn.declName }) do
            withTacticInfoContext stx do
-             evalFn.value stx
-@@ -357,6 +368,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
+-            evalFn.value stx
++            -- An error logged while it runs stops the command once the tactic has ended, if it is still logged.
++            if ← mayDropMessages evalFn stx then Turbo.asAttempt (evalFn.value stx) else evalFn.value stx
+             if !evalFn.isBuiltin then
+               recordExtraModUseFromDecl (isMeta := true) evalFn.declName
+         catch ex => handleEx evalFn.declName s failures ex (eval s evalFns)
+@@ -357,6 +389,7 @@ def closeUsingOrAdmit (tac : TacticM Unit) : TacticM Unit := do
      fun ex => do
        if (← read).recover then
          logException ex
@@ -1187,7 +1451,7 @@ index fc1cef6..ad5655d 100644
          admitGoal mvarId
          setGoals mvarIds
        else
-@@ -399,7 +411,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
+@@ -399,7 +432,7 @@ def withRecover (recover : Bool) (x : TacticM α) : TacticM α :=
  def withSuppressedMessages (action : TacticM α) : TacticM α := do
    let initialLog ← Core.getMessageLog
    try
@@ -1196,7 +1460,7 @@ index fc1cef6..ad5655d 100644
    finally
      Core.setMessageLog initialLog
  
-@@ -409,7 +421,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
+@@ -409,7 +442,7 @@ def withSuppressedMessages (action : TacticM α) : TacticM α := do
  def withCapturedMessages (action : TacticM α) : TacticM (α × List Message) := do
    let initialLog ← Core.getMessageLog
    let initialMsgCount := initialLog.toList.length
@@ -1364,6 +1628,33 @@ index bf73811..9ba7161 100644
  @[builtin_tactic Lean.Parser.Tactic.withUnfoldingAll] def evalWithUnfoldingAll : Tactic := fun stx =>
    withTransparency TransparencyMode.all <| evalTactic stx[1]
  
+diff --git a/src/Lean/Elab/Tactic/Grind/Basic.lean b/src/Lean/Elab/Tactic/Grind/Basic.lean
+index 93559fd..acf4434 100644
+--- a/src/Lean/Elab/Tactic/Grind/Basic.lean
++++ b/src/Lean/Elab/Tactic/Grind/Basic.lean
+@@ -2,6 +2,7 @@
+ Copyright (c) 2025 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ Authors: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ -/
+ module
+ prelude
+@@ -133,7 +134,13 @@ def mkInitialTacticInfo (stx : Syntax) : GrindTacticM (GrindTacticM Info) := do
+   return mkTacticInfo mctxBefore goalsBefore stx
+ 
+ @[inline] def withTacticInfoContext (stx : Syntax) (x : GrindTacticM α) : GrindTacticM α := do
+-  withInfoContext x (← mkInitialTacticInfo stx)
++  let mkInfo ← mkInitialTacticInfo stx
++  -- Leaner: as `Lean.Elab.Tactic.withTacticInfoContext`, where the checker leaves out the info trees that `lean` has,
++  -- the tactic drops the goals that it solved, and those found inconsistent, when it ends, as `mkInfo` does (B939).
++  if !(← getInfoState).enabled && (← Turbo.infoTreesLeftOut) then
++    try x finally pruneSolvedGoals
++  else
++    withInfoContext x mkInfo
+ 
+ structure EvalTacticFailure where
+   exception : Exception
 diff --git a/src/Lean/Elab/Tactic/Induction.lean b/src/Lean/Elab/Tactic/Induction.lean
 index 4b8b54b..74cdfe7 100644
 --- a/src/Lean/Elab/Tactic/Induction.lean
@@ -1480,7 +1771,7 @@ index e551319..68cc7cd 100644
      else
        throw ex
 diff --git a/src/Lean/Elab/Term/TermElabM.lean b/src/Lean/Elab/Term/TermElabM.lean
-index 3239909..61e49b3 100644
+index 3239909..69ff648 100644
 --- a/src/Lean/Elab/Term/TermElabM.lean
 +++ b/src/Lean/Elab/Term/TermElabM.lean
 @@ -2,6 +2,7 @@
@@ -1545,7 +1836,14 @@ index 3239909..61e49b3 100644
      withReuseContext inner (act inner)
  
  /--
-@@ -762,7 +780,7 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
+@@ -757,12 +775,14 @@ def withoutModifyingElabMetaStateWithInfo (x : TermElabM α) : TermElabM α := d
+   finally
+     set s
+     set sMeta
++    -- Leaner: with Meta's caches, of which native code notes what Lean keeps there.
++    Meta.noteCachePutBack
+ 
+ /--
    Execute `x` but discard changes performed to the state.
    However, the info trees and messages are not discarded. -/
  private def withoutModifyingStateWithInfoAndMessagesImpl (x : TermElabM α) : TermElabM α := do
@@ -1554,7 +1852,7 @@ index 3239909..61e49b3 100644
    try
      withSaveInfoContext x
    finally
-@@ -1218,6 +1236,161 @@ Returns whether `className` has a `deriving` handler installed.
+@@ -1218,6 +1238,184 @@ Returns whether `className` has a `deriving` handler installed.
  def hasDerivingHandler (className : Name) : IO Bool := do
    return (← derivableRef.get).contains className
  
@@ -1580,6 +1878,8 @@ index 3239909..61e49b3 100644
 +  recDepth : Nat
 +  maxRecDepth : Nat
 +  heartbeats : Nat
++  /-- How many times Meta's caches had been emptied (`Meta.cacheResets`). -/
++  resets : UInt64
 +  /-- The instantiated types and values of the local declarations the search reads, in the order
 +  `dependenciesWithoutMVars` visits them: a restore can undo an assignment inside one (a let value `x := ?v`) and a
 +  later step make another, with the free variable and the problem's type unchanged. -/
@@ -1588,6 +1888,8 @@ index 3239909..61e49b3 100644
 +/-- Instance problems whose last attempt was stuck, by metavariable id. One bounded table per
 +process, used with `synthInstance.stuckMemo`. -/
 +builtin_initialize stuckInstancesRef : IO.Ref (MVarIdMap StuckAttempt) ← IO.mkRef {}
++
++builtin_initialize Turbo.beforeRegionsFreed do stuckInstancesRef.set {}
 +
 +/-- The free variables of `e` appended to `acc`, each once. -/
 +private partial def fvarsOf (e : Expr) (acc : Array FVarId) : Array FVarId :=
@@ -1601,10 +1903,10 @@ index 3239909..61e49b3 100644
 +  | _ => acc
 +
 +/-- The local declarations an instance search for `type` can read, instantiated, if none of them mentions a
-+metavariable: those of the free variables of `type` and of the local instances, and transitively of their
-+types and values, each type followed by its value. The other declarations of the context do not take part in
-+the search. A declaration keeps the metavariables of its elaboration (the universe of `[CommRing R]`, assigned
-+long ago), so they are instantiated first. -/
++metavariable, and the run has met no variable declared otherwise (`Meta.variablesClosed`): those of the free variables
++of `type` and of the local instances, and transitively of their types and values, each type followed by its value. The
++other declarations of the context do not take part in the search. A declaration keeps the metavariables of its
++elaboration (the universe of `[CommRing R]`, assigned long ago), so they are instantiated first. -/
 +private def dependenciesWithoutMVars (decl : MetavarDecl) (type : Expr) : TermElabM (Option (Array Expr)) := do
 +  let mut todo := decl.localInstances.foldl (fun acc li => fvarsOf li.fvar acc) (fvarsOf type #[])
 +  let mut decls := #[]
@@ -1621,6 +1923,8 @@ index 3239909..61e49b3 100644
 +    if let some v := dValue? then
 +      decls := decls.push v
 +      todo := fvarsOf v todo
++  if !todo.isEmpty then
++    if ← Meta.variablesClosed then return none
 +  return some decls
 +
 +/-- `type` with its metavariables abstracted, their types included, which a search reads too: a
@@ -1641,14 +1945,18 @@ index 3239909..61e49b3 100644
 +
 +/-- Whether a search in `env` reads the same instances, reducibility settings, classes and unification
 +hints as one in `old`: the states a shared instance scope guards, which `open … in`, `classical` and
-+`addInstance` change, in the same scope of a module: its public scope (`Environment.isExporting`) does not
-+see private instances, with every state the same. -/
++`addInstance` change, and the reducibility settings of the module's own declarations, which a shared scope
++reads only where no problem it shares can mention them (B638) but a stuck problem can, and which a metaprogram
++can change in `CoreM` while a term is elaborated (B726); in the same scope of a module: its public scope
++(`Environment.isExporting`) does not see private instances, with every state the same. -/
 +private def sameInstanceStates (old env : Environment) : Bool :=
 +  Meta.stateAddr old == Meta.stateAddr env ||
 +    old.isExporting == env.isExporting &&
 +    (Meta.sharedSynthInstanceGuards.all fun g => g old == g env) &&
 +      Meta.stateAddr (Meta.unificationHintExtension.getState old) ==
-+        Meta.stateAddr (Meta.unificationHintExtension.getState env)
++        Meta.stateAddr (Meta.unificationHintExtension.getState env) &&
++      Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) old) ==
++        Meta.stateAddr (reducibilityCoreExt.getState (asyncMode := .local) env)
 +
 +/-- The options, the configuration key, the `synthPending` depth and the universe approximation mode
 +under which `synthInstance.stuckMemo` remembers and skips attempts; `none` where it does neither: with
@@ -1671,20 +1979,28 @@ index 3239909..61e49b3 100644
 +local declaration it reads can spare it while none of them mentions a metavariable. Its outcome then
 +depends on the instantiated type and the depth, and on what else the search reads: the types of the
 +type's metavariables (`stuckClosure?`), the instances, reducibility settings, classes and unification
-+hints of the environment, which `open … in` changes for a part of a term, and the scope of a module
-+(`sameInstanceStates`), and the options, the configuration and the `synthPending` depth. `rememberStuck` records such attempts with all of these, and this
-+skips a repetition only where all of them are the same. Metavariable ids are only unique within a run,
-+but a stale entry with all of these the same describes an attempt that would be stuck as well. A skipped
-+repetition also starts no deeper than the attempt, under the same recursion limit: one that starts deeper can
-+reach `maxRecDepth` where the attempt did not, and Lean's search then fails, as when a `▸` nested deep in a term
-+retries a numeral's `OfNat ?α n` first met where it is written (B327). An attempt that started above its limit is not
-+recorded (`rememberStuck`): it could not reach the limit, since `withIncRecDepth` compares for equality, where a
-+repetition below the limit can (B331).
++hints of the environment, which `open … in` changes for a part of a term and a metaprogram in `CoreM`, and the scope
++of a module (`sameInstanceStates`), and the options, the configuration and the `synthPending` depth, and Lean's caches,
++which can hold an answer found under other settings (B687) until they are emptied, as `open … in` empties them, and Lean
++then searches again (B728). The attempt made again also leaves in the emptied caches the types it finds, of `f k` say,
++which Lean goes on reading after a tactic has changed the type of `f` in place: where the problem reads a variable, the
++caches must not have been emptied since (B835). And where `f` is declared as it was again, after a `first` has gone
++back, they can hold the type that `f k` had meanwhile: a run that met a variable declared otherwise skips nothing that
++reads one (B847). `rememberStuck` records such attempts with all of these, where Meta's caches were clean
++(`Meta.cachesClean`) when the attempt started and when it ended, and this skips a repetition only where all of them are
++the same and the caches are clean. Metavariable ids are only unique within a run, but a stale entry with all of these
++the same describes an attempt that would be stuck as well. A skipped repetition also starts no deeper than the attempt,
++under the same recursion limit: one that starts deeper can reach `maxRecDepth` where the attempt did not, and Lean's
++search then fails, as when a `▸` nested deep in a term retries a numeral's `OfNat ?α n` first met where it is written
++(B327). An attempt that started above its limit is not recorded (`rememberStuck`): it could not reach the limit, since
++`withIncRecDepth` compares for equality, where a repetition below the limit can (B331).
 +
 +Lean attempts the problem again, so a skip returns the heartbeats that the recorded attempt took, for
 +the caller to charge: the memo saves time, not heartbeats. Looking up and recording are not charged. -/
-+private def stuckUnchanged (instMVar : MVarId) (type : Expr) : TermElabM (Option Nat) := Meta.withoutHeartbeats do
++private def stuckUnchanged (instMVar : MVarId) (type : Expr) (clean : Bool) : TermElabM (Option Nat) :=
++    Meta.withoutHeartbeats do
 +  let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return none
++  unless clean do return none
 +  let some s := (← stuckInstancesRef.get).get? instMVar | return none
 +  let core ← readThe Core.Context
 +  unless s.depth == (← getMCtx).depth && s.configKey == configKey && s.synthPendingDepth == synthPendingDepth &&
@@ -1696,9 +2012,14 @@ index 3239909..61e49b3 100644
 +  unless closure.equal s.closure do return none
 +  let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return none
 +  unless decls.size == s.decls.size && (decls.zip s.decls).all fun (a, b) => a.equal b do return none
++  unless decls.isEmpty || s.resets == (← Meta.cacheResets) do return none
 +  return some s.heartbeats
 +
-+private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) : TermElabM Unit := Meta.withoutHeartbeats do
++/-- Records a stuck attempt that took `heartbeats`, where Meta's caches were clean when it started (`clean`) and still
++are: then it read only what Lean finds again (B728). -/
++private def rememberStuck (instMVar : MVarId) (type : Expr) (heartbeats : Nat) (clean : Bool) : TermElabM Unit :=
++    Meta.withoutHeartbeats do
++  unless clean && (← Meta.cachesClean) do return
 +  let some (opts, configKey, synthPendingDepth, univApprox) ← stuckMemoContext? | return
 +  let some decls ← dependenciesWithoutMVars (← instMVar.getDecl) type | return
 +  let some closure ← stuckClosure? type | return
@@ -1709,18 +2030,20 @@ index 3239909..61e49b3 100644
 +  let attempt : StuckAttempt :=
 +    { depth := (← getMCtx).depth, type, closure, env := ← getEnv, opts, configKey,
 +      synthPendingDepth, univApprox, recDepth := core.currRecDepth, maxRecDepth := core.maxRecDepth, heartbeats,
-+      decls }
++      resets := ← Meta.cacheResets, decls }
 +  stuckInstancesRef.modify fun m =>
 +    (if m.size < 4096 then m else {}).insert instMVar attempt
 +
  /--
    Try to synthesize metavariable using type class resolution.
    This method assumes the local context and local instances of `instMVar` coincide
-@@ -1234,6 +1407,12 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1234,6 +1432,14 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
    let instMVarDecl ← getMVarDecl instMVar
    let type := instMVarDecl.type
    let type ← instantiateMVars type
-+  if let some heartbeats ← stuckUnchanged instMVar type then
++  -- Leaner: the stuck memo answers, and records, only while Meta's caches are clean (B728). Costs no heartbeats.
++  let clean ← Meta.cachesClean
++  if let some heartbeats ← stuckUnchanged instMVar type clean then
 +    -- Leaner: charged what the attempt it repeats took (`Lean.Turbo.charge`: a limit that only such charges
 +    -- overflow makes the checker elaborate the candidate again, without the memo).
 +    Lean.Turbo.charge heartbeats
@@ -1729,18 +2052,18 @@ index 3239909..61e49b3 100644
    let result ← trySynthInstance type maxResultSize?
    match result with
    | LOption.some val =>
-@@ -1271,7 +1450,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
+@@ -1271,7 +1477,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
        unless (← isDefEq (mkMVar instMVar) val) do
          throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
      return true
 -  | .undef => return false -- we will try later
 +  | .undef =>
-+    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start)
++    rememberStuck instMVar type ((← IO.getNumHeartbeats) - start) clean
 +    return false -- we will try later
    | .none  =>
      if (← read).ignoreTCFailures then
        return false
-@@ -1358,12 +1539,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
+@@ -1358,12 +1566,35 @@ private def mkSyntheticSorryFor (expectedType? : Option Expr) : TermElabM Expr :
      | some expectedType => pure expectedType
    mkLabeledSorry expectedType (synthetic := true) (unique := false)
  
@@ -1776,7 +2099,7 @@ index 3239909..61e49b3 100644
    mkSyntheticSorryFor expectedType?
  
  /-- If `mayPostpone == true`, throw `Exception.postpone`. -/
-@@ -1689,11 +1893,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
+@@ -1689,11 +1920,15 @@ private def elabUsingElabFnsAux (s : SavedState) (stx : Syntax) (expectedType? :
        | _ => throw ex
  
  private def elabUsingElabFns (stx : Syntax) (expectedType? : Option Expr) (catchExPostpone : Bool) : TermElabM Expr := do
@@ -1814,19 +2137,61 @@ index 0f15720..abd2ba4 100644
      modify fun st => { st with snapshotTasks := #[], messages := {} }
      return msgs.toArray
    finally
-diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
-index 4cc6fac..dcb819e 100644
---- a/src/runtime/interrupt.cpp
-+++ b/src/runtime/interrupt.cpp
+diff --git a/src/kernel/kernel_exception.h b/src/kernel/kernel_exception.h
+index 243b536..f938f87 100644
+--- a/src/kernel/kernel_exception.h
++++ b/src/kernel/kernel_exception.h
 @@ -3,6 +3,7 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
  Released under Apache 2.0 license as described in the file LICENSE.
  
  Author: Leonardo de Moura
 +Modified by Uncharted Intelligence for Leaner (see NOTICE).
  */
+ #pragma once
+ #include "kernel/environment.h"
+@@ -149,6 +150,19 @@ public:
+     expr const & get_proj() const { return m_proj; }
+ };
+ 
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void);
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void);
++
++/* Leaner: a kernel call from Lean, counted from its start until the exception that ends it, if any, has unwound it,
++   for `lean_turbo_kernel_busy` (B412). */
++class scope_kernel_call {
++public:
++    scope_kernel_call() { lean_turbo_kernel_call_begin(); }
++    ~scope_kernel_call() { lean_turbo_kernel_call_end(); }
++    scope_kernel_call(scope_kernel_call const &) = delete;
++    scope_kernel_call & operator=(scope_kernel_call const &) = delete;
++};
++
+ /*
+ Helper function for interfacing C++ code with code written in Lean.
+ It executes closure `f` which produces an object_ref of type `A` and may throw
+@@ -159,6 +173,7 @@ are not `kernel_exception`.
+ */
+ template<typename A>
+ object * catch_kernel_exceptions(std::function<A()> const & f) {
++    scope_kernel_call call;
+     try {
+         A a = f();
+         return mk_cnstr(1, a).steal();
+diff --git a/src/runtime/interrupt.cpp b/src/runtime/interrupt.cpp
+index 4cc6fac..a8c2e20 100644
+--- a/src/runtime/interrupt.cpp
++++ b/src/runtime/interrupt.cpp
+@@ -3,7 +3,9 @@ Copyright (c) 2013 Microsoft Corporation. All rights reserved.
+ Released under Apache 2.0 license as described in the file LICENSE.
+ 
+ Author: Leonardo de Moura
++Modified by Uncharted Intelligence for Leaner (see NOTICE).
+ */
++#include <atomic>
  #include <limits>
  #include "runtime/thread.h"
-@@ -54,6 +55,24 @@ void check_heartbeat() {
+ #include "runtime/interrupt.h"
+@@ -54,6 +56,24 @@ void check_heartbeat() {
          throw_heartbeat_exception();
  }
  
@@ -1851,21 +2216,80 @@ index 4cc6fac..dcb819e 100644
  LEAN_THREAD_VALUE(size_t, g_max_rec_depth, 0);
  LEAN_THREAD_VALUE(size_t, g_rec_depth, 0);
  
-@@ -94,7 +113,12 @@ static bool cancel_tk_is_set(lean_object * tk) {
+@@ -72,6 +92,9 @@ LEAN_EXPORT scope_max_rec_depth::scope_max_rec_depth(size_t max) :
+     m_max(g_max_rec_depth, max), m_curr(g_rec_depth, 0) {}
+ 
+ LEAN_EXPORT scope_rec_depth::scope_rec_depth() {
++    /* Leaner: the kernel also stops where a quarter of its stack is all that is left, as its frames are smaller than
++       Lean's on some paths (`check_kernel_stack`). Paths that nest fewer levels than Lean's still go deeper. */
++    check_kernel_stack("type checker");
+     g_rec_depth++;
+     if (g_max_rec_depth > 0 && g_rec_depth > g_max_rec_depth * g_kernel_rec_depth_factor) {
+         g_rec_depth--;
+@@ -94,12 +117,61 @@ static bool cancel_tk_is_set(lean_object * tk) {
      return lean_unbox(lean_to_ref(setRef)->m_value) != 0;
  }
  
 +extern "C" uint8_t lean_turbo_interrupted_raw(void);
 +
++// Leaner: whether `check_interrupted` threw on this thread since `lean_turbo_clear_interrupt_thrown`. The kernel's
++// type checker reads it while an exception unwinds it, to tell an interruption from a kernel error (B399).
++LEAN_THREAD_VALUE(bool, g_interrupt_thrown, false);
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_interrupt_thrown(void) { return g_interrupt_thrown ? 1 : 0; }
++
++extern "C" LEAN_EXPORT void lean_turbo_clear_interrupt_thrown(void) { g_interrupt_thrown = false; }
++
++// Leaner: how many kernel calls from Lean run in this process, each from its start until the exception that ends it,
++// if any, has unwound it (`scope_kernel_call` in `catch_kernel_exceptions`). A check stopped deep in a recursion unwinds
++// it one C++ frame at a time, which can take as long as the recursion did; the tactic server's watchdog waits for that
++// rather than end the server (B412).
++static std::atomic<size_t> g_kernel_calls(0);
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_begin(void) { g_kernel_calls.fetch_add(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT void lean_turbo_kernel_call_end(void) { g_kernel_calls.fetch_sub(1, std::memory_order_relaxed); }
++
++extern "C" LEAN_EXPORT uint8_t lean_turbo_kernel_busy(void) {
++    return g_kernel_calls.load(std::memory_order_relaxed) != 0 ? 1 : 0;
++}
++
++extern "C" uint8_t lean_turbo_held(void);
++extern "C" uint8_t lean_turbo_armed(void);
++extern "C" uint8_t lean_turbo_cancel_requested(void);
++extern "C" uint8_t lean_turbo_deadline_passed(void);
++
++// Leaner: whether something can stop the check running on this thread: its cancellation token, or, in a worker that
++// takes them (`lean_turbo_armed`), a cancellation signal or the worker's wall-clock deadline (B403, B403b).
++extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_possible(void) {
++    return g_cancel_tk != nullptr || lean_turbo_armed() ? 1 : 0;
++}
++
++// Leaner: whether `check_interrupted` would throw now, reading the clock rather than on one call in 64. The kernel's
++// type checker asks it while it frees its caches, which have no interruption point (B403).
++extern "C" LEAN_EXPORT uint8_t lean_turbo_stop_requested(void) {
++    if (!lean_turbo_held() && (lean_turbo_cancel_requested() || lean_turbo_deadline_passed()))
++        return 1;
++    return g_cancel_tk && cancel_tk_is_set(g_cancel_tk) ? 1 : 0;
++}
++
  void check_interrupted() {
 +    // A worker's cancellation signal or wall-clock deadline (`runtime/turbo.c`).
-+    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions())
++    if (lean_turbo_interrupted_raw() != 0 && !std::uncaught_exceptions()) {
++        g_interrupt_thrown = true;
 +        throw interrupted();
++    }
      if (g_cancel_tk) {
          // `g_cancel_tk` is owned by the enclosing `scope_cancel_tk`, so it stays alive for the
          // duration of this call without an explicit `inc_ref`.
+         if (cancel_tk_is_set(g_cancel_tk) &&
+             !std::uncaught_exceptions()) {
++            g_interrupt_thrown = true;
+             throw interrupted();
+         }
+     }
 diff --git a/src/runtime/io.cpp b/src/runtime/io.cpp
-index 422e31c..a71763c 100644
+index 422e31c..511f8a5 100644
 --- a/src/runtime/io.cpp
 +++ b/src/runtime/io.cpp
 @@ -1286,6 +1286,7 @@ extern "C" LEAN_EXPORT obj_res lean_io_create_tempfile(lean_object * /* w */) {
@@ -1911,43 +2335,62 @@ index 422e31c..a71763c 100644
      } else {
          obj_res res = lean_io_result_mk_ok(mk_string(req.path));
          uv_fs_req_cleanup(&req);
-@@ -1547,10 +1554,45 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
+@@ -1547,10 +1554,64 @@ static obj_res lean_io_as_task_fn(obj_arg act, obj_arg) {
      return object_ref(r.raw(), true).steal();
  }
  
 +/* Leaner (B294): a task started while a checked elaboration logs its charges, or by a task that belongs to one, belongs
 +   to that elaboration, so that a heartbeat limit's overflow in it counts for that elaboration only (`runtime/turbo.c`).
-+   Without an owner (always in plain `lean`) a task is started as in Lean. */
++   Leaner (B978): a task runs with the `infoTreesLeftOut` flag of the thread that started it (`runtime/turbo.c`), as a
++   task that `Core.wrapAsync` makes does (`Lean.Turbo.withInfoTreesLeftOutOf`): where the checker leaves out of a text
++   the info trees that `lean` has, a task that the text's code started by hand (`IO.asTask` of a monad that it runs
++   itself) ran on another thread with the flag unset, and its tactics kept the goals they solved where `lean`'s, whose
++   copy of the state has the trees, drop them. Without an owner and with the flag unset (always in plain `lean`) a task
++   is started as in Lean, and runs with the flag of the thread that runs it, as a `sync` map does on the thread that
++   resolves what it maps (B987). */
 +extern "C" uint64_t lean_turbo_charge_owner(void);
 +extern "C" uint64_t lean_turbo_swap_charge_owner(uint64_t owner);
++extern "C" uint8_t lean_turbo_info_trees_left_out(void);
++extern "C" uint8_t lean_turbo_swap_info_trees_left_out(uint8_t left_out);
 +
 +namespace {
++/* What a task takes from the thread that started it, `tag` = 2 * owner + flag: its owner, where it has one, and the
++   flag, each set for the task's length. */
 +struct turbo_owned_task_scope {
-+    uint64_t m_previous;
-+    explicit turbo_owned_task_scope(b_obj_arg owner) : m_previous(lean_turbo_swap_charge_owner(lean_unbox(owner))) {}
-+    ~turbo_owned_task_scope() { lean_turbo_swap_charge_owner(m_previous); }
++    uint64_t m_owner;
++    uint64_t m_previous_owner = 0;
++    uint8_t m_previous_left_out;
++    explicit turbo_owned_task_scope(b_obj_arg tag) : m_owner(lean_unbox(tag) >> 1) {
++        if (m_owner != 0) m_previous_owner = lean_turbo_swap_charge_owner(m_owner);
++        m_previous_left_out = lean_turbo_swap_info_trees_left_out(lean_unbox(tag) & 1);
++    }
++    ~turbo_owned_task_scope() {
++        lean_turbo_swap_info_trees_left_out(m_previous_left_out);
++        if (m_owner != 0) lean_turbo_swap_charge_owner(m_previous_owner);
++    }
 +};
 +}
 +
-+/* {α : Type} (act : BaseIO α) (owner : USize) (_ : IO.RealWorld) : α */
-+static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg owner, obj_arg) {
-+    turbo_owned_task_scope scope(owner);
++/* {α : Type} (act : BaseIO α) (tag : USize) (_ : IO.RealWorld) : α */
++static obj_res lean_io_as_task_owned_fn(obj_arg act, obj_arg tag, obj_arg) {
++    turbo_owned_task_scope scope(tag);
 +    object_ref r(apply_1(act, io_mk_world()));
 +    return object_ref(r.raw(), true).steal();
 +}
 +
-+/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts, the closure
-+   of `owned_fn` (arity 3) on `f` and that owner. */
++/* The closure of `fn` (arity 2) on `f`, or, when the calling thread's elaboration owns the task it starts or the
++   thread's `infoTreesLeftOut` is set, the closure of `owned_fn` (arity 3) on `f` and what the task takes from it. */
 +static object * turbo_task_closure(void * fn, void * owned_fn, obj_arg f) {
 +    uint64_t owner = lean_turbo_charge_owner();
-+    if (owner == 0) {
++    uint8_t left_out = lean_turbo_info_trees_left_out();
++    if (owner == 0 && left_out == 0) {
 +        object * c = lean_alloc_closure(fn, 2, 1);
 +        lean_closure_set(c, 0, f);
 +        return c;
 +    }
 +    object * c = lean_alloc_closure(owned_fn, 3, 2);
 +    lean_closure_set(c, 0, f);
-+    lean_closure_set(c, 1, lean_box(owner));
++    lean_closure_set(c, 1, lean_box(owner * 2 + (left_out != 0)));
 +    return c;
 +}
 +
@@ -1959,13 +2402,13 @@ index 422e31c..a71763c 100644
      object * t = lean_task_spawn_core(c, lean_unbox(prio), /* keep_alive */ true);
      return t;
  }
-@@ -1561,18 +1603,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
+@@ -1561,18 +1622,23 @@ static obj_res lean_io_bind_task_fn(obj_arg f, obj_arg a) {
      return object_ref(r.raw(), true).steal();
  }
  
-+/* {α β : Type} (f : α → BaseIO β) (owner : USize) (a : α) : β */
-+static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg owner, obj_arg a) {
-+    turbo_owned_task_scope scope(owner);
++/* {α β : Type} (f : α → BaseIO β) (tag : USize) (a : α) : β */
++static obj_res lean_io_bind_task_owned_fn(obj_arg f, obj_arg tag, obj_arg a) {
++    turbo_owned_task_scope scope(tag);
 +    object_ref r(apply_2(f, a, io_mk_world()));
 +    return object_ref(r.raw(), true).steal();
 +}
@@ -2141,7 +2584,7 @@ index 2bf04e4..1904fe7 100644
      if (pid == 0) {
          if (!inherit_env) {
 diff --git a/src/runtime/uv/event_loop.cpp b/src/runtime/uv/event_loop.cpp
-index f39848b..e2c7ee2 100644
+index f39848b..9473085 100644
 --- a/src/runtime/uv/event_loop.cpp
 +++ b/src/runtime/uv/event_loop.cpp
 @@ -5,6 +5,11 @@ Released under Apache 2.0 license as described in the file LICENSE.
@@ -2236,7 +2679,7 @@ index f39848b..e2c7ee2 100644
      if (uv_mutex_trylock(&event_loop->mutex) != 0) {
          event_loop->n_waiters++;
          event_loop_interrupt(event_loop);
-@@ -101,6 +172,34 @@ void event_loop_run_loop(event_loop_t * event_loop) {
+@@ -101,6 +172,48 @@ void event_loop_run_loop(event_loop_t * event_loop) {
      }
  }
  
@@ -2268,6 +2711,33 @@ index f39848b..e2c7ee2 100644
 +        event_loop_unlock(&global_ev);
 +}
 +
++/* Leaner: whether the loop holds something of a file's or request's: a handle that is active and referenced other
++   than the loop's own wakeup handle (a timer, a socket, a signal watcher), or a request under way (a DNS lookup).
++   A pool's worker that finds one after a file or request ends once it has answered, as `lean` ends them with the
++   file's process (`Lean.Turbo.Engine.tasksLeft`, B531). False in a process that has not used the loop since its
++   fork, whose loop holds nothing of its own, and in a single-threaded one, which cannot use it. */
++extern "C" LEAN_EXPORT bool lean_is_single_threaded();  // runtime/object.cpp; no header declares it
++extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
++    if (g_loop_after_fork.load(std::memory_order_acquire) != 0 || lean_is_single_threaded()) return 0;
++    event_loop_lock(&global_ev);
++    bool busy = global_ev.loop->active_handles > 1 || global_ev.loop->active_reqs.count > 0;
++    event_loop_unlock(&global_ev);
++    return busy;
++}
++
  /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
  extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
      bool accum = lean_ctor_get_uint8(options, 0);
+@@ -140,6 +253,12 @@ void initialize_libuv_loop() {
+ 
+ #else
+ 
++/* Leaner: see above; there is no loop here (the stub is first, before upstream's, whose text differs
++   between versions). */
++extern "C" LEAN_EXPORT uint8_t lean_turbo_loop_busy() {
++    return 0;
++}
++
+ /* Std.Internal.UV.Loop.configure (options : Loop.Options) : BaseIO Unit */
+ extern "C" LEAN_EXPORT lean_obj_res lean_uv_event_loop_configure(b_obj_arg options) {
+     return io_result_mk_error("lean_uv_event_loop_configure is not supported");

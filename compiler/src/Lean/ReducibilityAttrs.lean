@@ -76,6 +76,22 @@ builtin_initialize reducibilityExtraExt : SimpleScopedEnvExtension (Name × Redu
     finalizeImport := fun d => d.switch
   }
 
+/-- Leaner (S212, B788): the compiled code of `getReducibilityStatusCore`, under the C name of stock's function: the
+module's entries are searched through `Kernel.importedEntriesFind`. `getReducibilityStatusCore` keeps stock's
+definition, which the kernel and the elaborator see; `@[extern]` makes its calls run this code. -/
+@[export l_Lean_getReducibilityStatusCore]
+private def getReducibilityStatusCoreImported (env : Environment) (declName : Name) : ReducibilityStatus :=
+  let m := reducibilityExtraExt.getState env
+  if let some status := m.find? declName then
+    status
+  else match env.getModuleIdxFor? declName with
+  | some modIdx =>
+    match Kernel.importedEntriesFind (reducibilityCoreExt.getModuleEntries env modIdx) (declName, .semireducible) with
+    | some (_, status) => status
+    | none => .semireducible
+  | none => (reducibilityCoreExt.getState (asyncDecl := declName) env).find? declName |>.getD .semireducible
+
+@[extern "l_Lean_getReducibilityStatusCore"]
 def getReducibilityStatusCore (env : Environment) (declName : Name) : ReducibilityStatus :=
   let m := reducibilityExtraExt.getState env
   if let some status := m.find? declName then

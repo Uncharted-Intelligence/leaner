@@ -33,19 +33,22 @@ It locates the engine in this order:
    `leaner` is the standalone `~/.leaner/bin/leaner` dispatcher),
    `$LEANER_HOME/current/bin/lean`, or the highest installed `>= v4.33.0`
    toolchain under `$LEANER_HOME/toolchains/<version>/bin/lean` (`$LEANER_HOME`
-   defaults to `~/.leaner`).
+   defaults to the installation of the `leaner` on `PATH`, the folder above its
+   `bin/` when that folder holds `toolchains/`, and otherwise to `~/.leaner`).
 
 If `$LEANER_TOOLCHAIN` or `lean-toolchain` names an unsupported channel, a
 version below `v4.33.0`, or a version that is not installed, `find_binary` raises
 `LeanerNotFound` rather than falling back to another toolchain. `lake()`,
 `build()`, `snapshot()`, and `doctor()` follow the same project-scoped
-resolution and run the `lake` belonging to the resolved toolchain.
+resolution and run the `lake` next to the resolved `lean`, or the `lake` on
+`PATH` when there is none there.
 
 For Mathlib, run your program inside a Lake project that depends on Mathlib, as
 for the `leaner` command, or pass `project=` with the project's folder; the
-package asks the project's `lake env` for Mathlib's location once. With
-`use_lake_env=False` it uses no project, for proofs that import only Lean's own
-library (`imports="Lean"`).
+package asks the project's `lake env` for Mathlib's location once. A
+`LEAN_PATH` set in the environment is used as it is instead, whatever `project=`
+names. With `use_lake_env=False` it uses no project, for proofs that import only
+Lean's own library (`imports="Lean"`).
 
 ## What a verdict means
 
@@ -59,11 +62,15 @@ verdict reports each (`used_sorry`, `declared_axiom`, `axioms`). Count a proof a
 correct when `ok` is true and `used_sorry` is not.
 
 `verdict.is_complete` is `True` when `ok` is true and neither `used_sorry`,
-`timeout`, nor `canceled` is set—use it (or `strict=True`) when you want a
-single boolean for a finished proof.
+`timeout`, nor `canceled` is set—use it when you want a single boolean for a
+finished proof. Without `strict=True` it also holds for a proof that rests on an
+axiom it declares (`declared_axiom`) or on `native_decide`: for proofs you do not
+trust, use it together with `strict=True`.
 
 For proofs you do not trust, such as a model's, pass `strict=True`. A proof may
-then only state and prove theorems: `sorry`, `native_decide`, code that runs
+then only declare theorems, lemmas, examples and plain definitions (`def`,
+`abbrev`), with `open`, `namespace`, `section`, `end`, `variable` and `universe`
+around them: `sorry`, `native_decide`, code that runs
 while it is checked (`#eval`, `run_tac`), option changes, network access and
 search tactics are refused before anything runs, and an accepted proof's axioms
 stay inside `propext`, `Classical.choice` and `Quot.sound`. A refused proof's
@@ -74,8 +81,11 @@ checker = ResidentChecker(strict=True)
 ```
 
 A request may also have a `header`: commands such as `open` or `variable` that
-come before the statement. The `header`, `statement` and `target` are trusted and
-never filtered; only `cmd` is. So never put text you do not trust in a header.
+come before the statement. The `header`, `statement` and `target` are trusted,
+and the proof policy applies to `cmd` alone; under `strict`, a header or
+statement that turns on `autoImplicit`, `relaxedAutoImplicit`, `Elab.async` or a
+`debug.*` option is still refused. So never put text you do not trust in a
+header.
 
 ## Checking proofs
 
@@ -92,10 +102,16 @@ with ResidentChecker(imports="Lean", use_lake_env=False, jobs=4) as checker:
 ```
 
 `check` returns one verdict per request, in request order, and raises if the
-engine breaks that guarantee. `check_unordered` yields verdicts as they finish;
-a batch you stop reading is cancelled before the next one is sent. Request ids
-must be unique within a batch. A request may carry `deadline_ms`, which stops
-its check after that many milliseconds and answers with `timeout=True`.
+engine breaks that guarantee. With a `ResidentChecker`, `check_unordered`
+yields verdicts as they finish; a batch you stop reading is cancelled before the
+next one is sent, and read again it gives its other verdicts, `canceled=True`
+for the requests that were stopped. With a `BatchChecker`, it yields them once
+the whole batch is checked. Request ids
+must be unique within a batch. A request may also be a mapping with the same
+fields, or an `(id, cmd, target, statement)` tuple; an `(id, cmd)` pair has no
+target or statement, so Leaner refuses it whatever its proof. A request may carry `deadline_ms`, which stops
+its check after that many milliseconds and answers with `timeout=True`; 0 means
+no deadline, which also overrides the checker's own `deadline_ms`.
 
 `ResidentChecker` keeps one Leaner process, with its imports loaded, for the
 life of the object, and checks each batch of requests in its worker processes,
@@ -106,12 +122,14 @@ another thread.
 
 A verdict carries `ok`, `failure_reason`, `errors`, `warnings`, `decls`,
 `axioms`, `bad_axioms`, `declared_axiom`, `used_sorry`, `canceled`, `timeout`,
-timings, and `raw`, the engine's answer as it came.
+timings, `checked`, false when no worker was left to check the request, which
+says nothing of its proof (a `ResidentChecker` starts another process for its
+next call), and `raw`, the engine's answer as it came.
 
 | argument | default | meaning |
 |---|---|---|
 | `jobs` | 8 | worker processes, each checking one proof at a time; more help up to the number of hardware threads ([running Leaner fast](../docs/performance.md#workers)) |
-| `spares` | `max(2, jobs // 2)` | how many workers may be replaced, after a proof crashes or hangs one, before the run gives up |
+| `spares` | `max(2, workers // 2)`, `workers` being `jobs` (for a `BatchChecker`, the number of requests when a call has fewer) | how many workers may be replaced after a proof crashes or hangs one; past that the workers left check the rest, and a request no worker is left to check comes back with `checked=False` |
 | `heartbeats` | 200000 | elaboration budget per check; 0 is unlimited |
 | `timeout_s` | 60 | wall-clock cap per check; a worker past it is replaced |
 | `strict` | `False` | `True` for the strict verdict above |
@@ -142,18 +160,32 @@ restarts the server. Whenever a server process ends (a timeout, a crash, or
 `close`), the states it issued are refused afterwards, never sent to the
 process that replaces it.
 
-The client waits `request_timeout_s` (120 s) for each answer; keep it above the
-server's own `timeout_s`. A new process answers nothing until its imports are
+The client waits `request_timeout_s` (120 s) for each tactic; keep it more than
+30 s above the server's own `timeout_s`, since the server answers a step whose
+kernel call is still unwinding up to 30 s past its timeout. An `apply_many`
+answer gets that for each distinct candidate (twice with `isolate_tactics`, or
+with `tactic_lanes` above 1 and more than one candidate), plus any `timeout_ms`
+above `timeout_s`. A new process answers nothing until its imports are
 loaded, so the first request after a start waits for that under
 `start_timeout_s` (600 s) instead.
 
 `done` means that no goals are left; `proved` means that the finished proof also
-passed Lean's kernel. Neither excludes `sorry`, which closes every goal: count a
-step as a proof when `proved` is true and `used_sorry` is not, or open the server
-with `strict=True`, which refuses `sorry`.
+passed Lean's kernel. Neither excludes `sorry`, which closes every goal, nor an
+axiom that the proof declared itself (`declared_axiom`; a step's `run_tac` can
+declare one): count a step as a proof when `proved` is true and neither
+`used_sorry` nor `declared_axiom` is, or open the server with `strict=True`,
+which refuses both. `closed_the_proof`, which the example above reads, counts
+a step by this rule (a step's `is_complete`, as a verdict's, does not look at
+`declared_axiom`).
 
 `TacticServerPool` shares a few server processes among many searches, and
 `leaner.aio` has `AsyncTacticServer` and `AsyncTacticServerPool` for asyncio.
+A step whose caller is cancelled (by `asyncio.wait_for`, say) returns at once.
+When the step has a time limit (`request_timeout_s` above 0; before the server
+is ready, `start_timeout_s` above 0 too) and its
+answer comes within it, the client reads that answer before the next request
+and keeps every other search's states. Otherwise it ends the server process,
+and the states of every search on it go with it.
 
 ## Checking files and folders
 
@@ -174,15 +206,20 @@ for verdict in report.wrong:
 The report sorts the verdicts into `correct`, `incomplete` (Lean accepts the
 proof, which uses `sorry`) and `wrong`, and `all_correct` is true when nothing is
 wrong or incomplete, which is when `leaner check` exits with 0. `results` holds
-every verdict, sorted by `id`: the file's path as you gave it, or the proof's
-`id` in its list.
+every verdict, sorted by `id`: the file's path as you gave it, with `~` expanded
+and a leading `./` and repeated `/` dropped, or the proof's `id` in its list (a
+number as its JSON text, its line number when it has none, and with several
+lists, the list's path and `:` before it).
 
 `check_files` takes one path or several, and `jobs`, `timeout_s`, `strict` and
 `imports`, which are the command's `--jobs`, `--timeout`, `--strict` and
 `--imports`. A file that imports Mathlib, or a module of your project, needs
-that project: run your program inside it, or pass `project=`. When the files
-cannot be checked at all, for example because Mathlib cannot be imported,
-`check_files` raises `LeanerError` instead of reporting the proofs as wrong.
+that project: run your program inside it, or pass `project=`. When `leaner
+check` cannot check every proof (it then exits with status 2, as when imports
+cannot be loaded, a pool is left without workers, or a list cannot be read, as
+one in which two proofs share an id),
+`check_files` raises `LeanerError` and returns no verdicts, rather than report
+the proofs it could not check as wrong.
 
 ## Building a project, snapshots, and diagnostics
 
@@ -197,7 +234,8 @@ snapshot("tactics.snap", tactics=True, project="~/my-project")  # and one for ta
 print(done.returncode)
 ```
 
-`lake` runs the `lake` of the Leaner toolchain with the arguments you give, and
+`lake` runs the `lake` of the Leaner toolchain (the one on `PATH` when the
+toolchain has none) with the arguments you give, and
 `build` runs its `lake build`, which [shares the loading of
 imports](../leanker/README.md) between files; `build("--fresh")` builds as Lean's
 Lake does. Both run in `project`, or else in the Lake project the current
@@ -208,10 +246,17 @@ instead, in the result's `stdout` and `stderr`.
 
 ## Errors
 
-Every error derives from `LeanerError`: `LeanerUsageError` for a wrong
-argument, `LeanerNotFound` when Leaner is not found, `LeanerTimeout`,
-`LeanerProtocolError` for a broken stream (the process is restarted), and
-`LeanerRequestError` for a step the engine refused.
+Every error of the package derives from `LeanerError`: `LeanerUsageError` for
+a wrong argument, `LeanerNotFound` when Leaner is not found,
+`LeanerProtocolError` for a broken stream (the process is restarted), with
+`LeanerTimeout`, a `LeanerProtocolError` too, for a deadline that ended the
+process (so catch `LeanerTimeout` before `LeanerProtocolError`),
+`LeanerRequestError` for a step the engine refused, `LeanerStateAffinityError`
+for a proof state used on another server process or after a restart, and
+`LeanerLeaseError` for a pool lease used after it went back to the pool. Two
+are Python's own: `TacticServerPool.lease(timeout=...)` raises `queue.Empty`
+when no server is free in time, and `leaner.aio` raises `TypeError` for a
+server option it does not know.
 
 ## Tests
 
